@@ -122,3 +122,18 @@ def resumable_waiting(conn: sqlite3.Connection) -> list[sqlite3.Row]:
         "SELECT * FROM film_imports w WHERE w.state = 'waiting_other' AND w.tmdb_id IS NOT NULL AND NOT EXISTS "
         "(SELECT 1 FROM film_imports i WHERE i.tmdb_id = w.tmdb_id AND i.state = 'importing') "
         "ORDER BY w.rip_id").fetchall()
+
+
+def rip_name(conn: sqlite3.Connection, rip_id, fingerprint: str | None = None, label: str | None = None) -> str:
+    """What to call a video rip on screen: "Title (Year)" once identified, else the disc label, else ""."""
+    row = conn.execute("SELECT title, year FROM film_imports WHERE rip_id = ?", (rip_id,)).fetchone() if rip_id else None
+    if row is not None and row["title"]:
+        return f"{row['title']} ({row['year']})" if row["year"] else row["title"]
+    if not fingerprint and rip_id:
+        found = conn.execute("SELECT fingerprint FROM video_rips WHERE rip_id = ?", (rip_id,)).fetchone()
+        fingerprint = found["fingerprint"] if found else None
+    if fingerprint:
+        disc = conn.execute("SELECT label FROM video_discs WHERE fingerprint = ?", (fingerprint,)).fetchone()
+        if disc is not None and disc["label"]:
+            return disc["label"]
+    return label or ""

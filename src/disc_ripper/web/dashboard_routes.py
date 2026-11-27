@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
-from .. import busy, cd_rips, db, drives, joblog, jobs, makemkv, presets, schedule_source, settings, video_rips
+from .. import busy, cd_rips, db, drives, film_imports, joblog, jobs, makemkv, presets, schedule_source, settings, video_rips
 from .. import titles as titles_mod
 from ..cdtoc import musicbrainz_disc_id
 from ..clock import utc_now
@@ -124,6 +124,29 @@ def _video_context(conn: sqlite3.Connection, drive_row: sqlite3.Row, grouped, co
     return ctx
 
 
+def job_names(conn: sqlite3.Connection, job_rows) -> dict[int, str]:
+    """A readable name for each job: the film or disc it is about, plus the title's role for rip_title."""
+    names = {}
+    for job in job_rows:
+        try:
+            params = json.loads(job["params"] or "{}")
+        except ValueError:
+            params = {}
+        kind = job["kind"]
+        if kind == "rip_title":
+            name = film_imports.rip_name(conn, params.get("rip_id"), params.get("fingerprint")) or "Disc"
+            role = "main title" if params.get("role") == "main" else f"extra {params.get('title')}"
+            names[job["id"]] = f"{name} ({role})"
+        elif kind == "scan_video":
+            names[job["id"]] = f"Scan of {params.get('label') or 'disc'}"
+        elif kind == "rip_cd":
+            row = cd_rips.get(conn, job["id"])
+            names[job["id"]] = (row["summary"] if row is not None and row["summary"] else "Audio CD")
+        else:
+            names[job["id"]] = f"{kind} job #{job['id']}"
+    return names
+
+
 def render_drive_card(
     conn: sqlite3.Connection, drive_row: sqlite3.Row, now: datetime, *, error: str | None = None,
     config, dvd_wait_pending=None, drive_wedged=None,
@@ -151,6 +174,7 @@ def render_drive_card(
         disc=disc,
         blocking=blocking,
         rips=rips,
+        names=job_names(conn, [j for j in (grouped.running, *grouped.queued, *grouped.recent) if j is not None]),
         **_video_context(conn, drive_row, grouped, config),
         wedged=bool(drive_wedged and drive_wedged(drive_row["id"])),
         dvd_waiting=bool(dvd_wait_pending and dvd_wait_pending(drive_row["id"])),

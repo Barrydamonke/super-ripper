@@ -65,6 +65,7 @@ def _active_rows(conn: sqlite3.Connection) -> list[dict]:
     for row in [*encodes.running(conn), *encodes.queued(conn)]:
         item = dict(row)
         item["name"] = Path(row["source"]).name
+        item["film"] = film_imports.rip_name(conn, row["rip_id"])
         item["preset_label"] = row["preset_name"]
         item["percent"] = int(round((row["progress"] or 0) * 100))
         if row["state"] == "queued":
@@ -205,7 +206,10 @@ def films_context(conn: sqlite3.Connection, *, now: datetime | None = None, erro
             "rip_id": rip["rip_id"], "label": disc["label"] if disc else "",
             "disc_type": DISC_NAMES.get(disc["disc_type"], "") if disc else "",
             "created_at": rip["created_at"], "files": views, "logs": logs,
-            "imp": imports.get(rip["rip_id"]), "starting": rip["rip_id"] in _STARTING,
+            "imp": imports.get(rip["rip_id"]), "waiting": (
+                filmimport.waiting_text(conn, rip["rip_id"])
+                if rip["main_title"] is not None and rip["rip_id"] not in imports and _radarr_set_up(conn) else None),
+            "starting": rip["rip_id"] in _STARTING,
             "in_library": rip["rip_id"] in in_library, "skipped": rip["rip_id"] in skipped,
             "failed_title": (ft := _failed_title(conn, rip, imports)),
             "failed_interrupted": ft is not None and ft[1] == "encode" and bool(

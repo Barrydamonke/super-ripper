@@ -55,6 +55,8 @@
     <p class="error">{% if rip.failed_title[1] == "rip" %}Title {{ rip.failed_title[0] }} didn't rip. Retry it on the drive's card, or import without it.{% elif rip.failed_interrupted %}Title {{ rip.failed_title[0] }}'s encode was interrupted. Retry it below, or import without it.{% else %}Title {{ rip.failed_title[0] }}'s encode failed. Retry it below, or import without it.{% endif %}
       {{ post_button("/films/import-anyway", rip, "Import anyway") }}</p>
   </div>
+{% elif not imp and rip.waiting %}
+  <p class="hint import-state">{{ rip.waiting }}</p>
 {% elif imp %}
   {% set state = imp.state %}
   <div class="import-state import-{{ state }}">

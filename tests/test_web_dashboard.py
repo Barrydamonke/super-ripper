@@ -496,7 +496,7 @@ def test_ripped_disc_offers_rip_again_and_done_line(dash, config):
     (config.downloads_dir / "7" / "title_t00.mkv").write_bytes(b"x")
     text = " ".join(_page(client).split())
     assert "Already ripped (downloads/7/)" in text and "Rip again" in text
-    assert "#7 done → downloads/7/SOME_FILM_t00.mkv (2:16:04, 38.2 GB)" in text
+    assert "done → downloads/7/SOME_FILM_t00.mkv (2:16:04, 38.2 GB)" in text
 
 
 def test_card_escapes_disc_text(dash):
@@ -537,7 +537,7 @@ def test_move_failed_shown_after_the_disc_ejects(dash, config):
     drives.set_media(conn, "serial:A", "empty", None, "", "t2")  # the disc ejected
     text = " ".join(_page(client).split())
     assert text.count("Couldn&#39;t move to downloads: disk full") >= 2  # the card and the recent line
-    assert f"#{job} done → Couldn&#39;t move to downloads: disk full" in text
+    assert "done → Couldn&#39;t move to downloads: disk full" in text
     assert 'hx-post="/dashboard/video/move"' in text
     r = client.post("/dashboard/video/move", data={"drive_id": "serial:A", "rip_id": job})
     assert r.status_code == 200 and "Move again" not in r.text
@@ -738,3 +738,65 @@ def test_dashboard_swaps_keep_open_menus(dash):
     js = client.get("/static/hold-open.js")
     assert js.status_code == 200 and "sseBeforeMessage" in js.text and "details[open]" in js.text
     assert 'src="/static/hold-open.js"' in text
+
+
+# -- B1: job lines name the disc or film ---------------------------------------
+
+def _card(client, conn):
+    from datetime import datetime
+
+    row = conn.execute("SELECT * FROM drives WHERE id = 'serial:A'").fetchone()
+    return dashboard_routes.render_drive_card(conn, row, datetime.now().astimezone(), config=client.app.state.config)
+
+
+def _video_job(conn, kind, params, state):
+    from disc_ripper import jobs, video_rips
+
+    video_rips.save_scan(conn, "fp1", "dvd", "THE_MATRIX", json.dumps({"titles": []}), 120, [], "serial:A", "t")
+    job = jobs.enqueue(conn, "serial:A", kind, {"fingerprint": "fp1", **params}, uses_drive=True, now="t")
+    with conn:
+        conn.execute("UPDATE jobs SET state = ? WHERE id = ?", (state, job))
+    return job
+
+
+def test_running_rip_title_shows_label_and_role_not_job_number(dash):
+    client, conn = dash
+    _video_job(conn, "rip_title", {"rip_id": 7, "title": 3, "role": "extra"}, "running")
+    html = _card(client, conn)
+    assert "THE_MATRIX" in html and "extra 3" in html
+    assert "rip_title job #" not in html
+
+
+def test_running_main_title_prefers_the_film_name(dash):
+    client, conn = dash
+    from disc_ripper import film_imports
+
+    job = _video_job(conn, "rip_title", {"rip_id": 7, "title": 0, "role": "main"}, "running")
+    with conn:
+        conn.execute("UPDATE jobs SET params = json_set(params, '$.rip_id', ?) WHERE id = ?", (job, job))
+        conn.execute("INSERT INTO video_rips (rip_id, fingerprint, state, created_at, updated_at) "
+                     "VALUES (?, 'fp1', 'ripping', 't', 't')", (job,))
+    film_imports.ensure(conn, job, "t")
+    film_imports.update(conn, job, "t", title="The Matrix", year=1999)
+    html = _card(client, conn)
+    assert "The Matrix (1999)" in html and "main title" in html
+
+
+def test_queued_scan_and_cd_lines_are_named(dash):
+    client, conn = dash
+    from disc_ripper import jobs
+
+    _video_job(conn, "scan_video", {"label": "THE_MATRIX"}, "queued")
+    cd = jobs.enqueue(conn, "serial:A", "rip_cd", {"disc_id": "d"}, uses_drive=True, now="t")
+    with conn:
+        conn.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (cd,))
+    html = _card(client, conn)
+    assert "THE_MATRIX" in html and "Audio CD" in html
+    assert "scan_video job #" not in html and "rip_cd job #" not in html
+
+
+def test_recent_rows_show_the_name(dash):
+    client, conn = dash
+    _video_job(conn, "rip_title", {"rip_id": 7, "title": 0, "role": "main"}, "done")
+    html = _card(client, conn)
+    assert "THE_MATRIX" in html.split("Recent:")[1]

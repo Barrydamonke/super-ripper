@@ -660,28 +660,53 @@ def failed_title(conn, rip_id: int) -> tuple[int, str] | None:
     return (t := min(found), found[t]) if found else None
 
 
+def import_wait(conn, rip_id: int, retry_pending=None, *, ignore_failed: bool = False) -> tuple[str, int] | None:
+    """Why this rip can't import yet, as (reason, count), or None when it is ready. Reasons: "no_rip",
+    "ripping", "has_import", "retry_pending", "encoding" (count = encodes still queued or running),
+    "failed_title", "no_main_encode"."""
+    rip = conn.execute("SELECT state, main_title, import_anyway FROM video_rips WHERE rip_id = ?",
+                       (rip_id,)).fetchone()
+    if rip is None:
+        return ("no_rip", 0)
+    if rip["state"] == "ripping":
+        return ("ripping", 0)
+    row = film_imports.get(conn, rip_id)
+    if row is not None and row["state"] != "identifying":
+        return ("has_import", 0)
+    if retry_pending is not None and retry_pending(rip_id):
+        return ("retry_pending", 0)
+    rows = encodes.for_rip(conn, rip_id)
+    pending = sum(1 for e in rows if e["state"] in ("queued", "running"))
+    if pending:
+        return ("encoding", pending)
+    if not (ignore_failed or rip["import_anyway"]) and failed_title(conn, rip_id) is not None:
+        return ("failed_title", 0)
+    if rip["main_title"] is None:  # TV-like: the flow marks it tv_skipped
+        done = any(e["state"] == "done" for e in rows)
+    else:
+        done = any(e["state"] == "done" and e["title"] == rip["main_title"] for e in rows)
+    return None if done else ("no_main_encode", 0)
+
+
 def ready_to_import(conn, rip_id: int, retry_pending=None, *, ignore_failed: bool = False) -> bool:
     """The whole disc is done: nothing left to rip, no encode of it queued or running, no retry waiting
     to happen, no failed title (unless the owner pressed Import anyway), and the main title has a
     finished encode. Importing earlier missed extras still being ripped, and the clean-up then deleted
     the folder under them."""
-    rip = conn.execute("SELECT state, main_title, import_anyway FROM video_rips WHERE rip_id = ?",
-                       (rip_id,)).fetchone()
-    if rip is None or rip["state"] == "ripping":
-        return False
-    row = film_imports.get(conn, rip_id)
-    if row is not None and row["state"] != "identifying":
-        return False
-    if retry_pending is not None and retry_pending(rip_id):
-        return False
-    rows = encodes.for_rip(conn, rip_id)
-    if any(e["state"] in ("queued", "running") for e in rows):
-        return False
-    if not (ignore_failed or rip["import_anyway"]) and failed_title(conn, rip_id) is not None:
-        return False
-    if rip["main_title"] is None:  # TV-like: the flow marks it tv_skipped
-        return any(e["state"] == "done" for e in rows)
-    return any(e["state"] == "done" and e["title"] == rip["main_title"] for e in rows)
+    return import_wait(conn, rip_id, retry_pending, ignore_failed=ignore_failed) is None
+
+
+def waiting_text(conn, rip_id: int) -> str | None:
+    """What the Films page says while a rip's import waits for encodes, or None."""
+    wait = import_wait(conn, rip_id)
+    if wait is None or wait[0] != "encoding":
+        return None
+    rip = conn.execute("SELECT main_title FROM video_rips WHERE rip_id = ?", (rip_id,)).fetchone()
+    pending = [e for e in encodes.for_rip(conn, rip_id) if e["state"] in ("queued", "running")]
+    main_pending = rip["main_title"] is not None and any(e["title"] == rip["main_title"] for e in pending)
+    if main_pending and len(pending) == 1:
+        return "Waiting for the main title's encode"
+    return f"Waiting for {len(pending)} encode{'' if len(pending) == 1 else 's'}"
 
 
 def import_rip_for(conn, encode_id: int, retry_pending=None) -> int | None:
