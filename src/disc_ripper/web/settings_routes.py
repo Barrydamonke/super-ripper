@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, Depends, Form, Request
+from fastapi.responses import HTMLResponse
 
-from .. import auth, filmimport, settings
+from .. import auth, filmimport, notify, settings
 from .auth_routes import set_session_cookie
 from .deps import get_conn, templates
 
@@ -102,6 +104,30 @@ async def settings_save(request: Request, conn: sqlite3.Connection = Depends(get
             log.exception("film import: looking for rips ready to import failed")
     options = await asyncio.to_thread(_radarr_options, request)
     return _render(request, conn, message="Settings saved.", options=options)
+
+
+@router.post("/settings/discord-test")
+async def discord_test(request: Request, discord_webhook_url: str = Form(""), conn: sqlite3.Connection = Depends(get_conn)):
+    """Send one test message; the answer is a line for htmx to show next to the button. The address is never echoed."""
+    url = discord_webhook_url.strip() or settings.get(conn, "discord_webhook_url")
+    if not url:
+        text = "Enter the webhook address first."
+    elif not url.startswith(notify.WEBHOOK_PREFIXES):
+        text = "That is not a Discord webhook address."
+    else:
+        services = getattr(request.app.state, "services", None)
+        send = getattr(services, "discord_send", notify.post_discord)
+        try:
+            result = await asyncio.to_thread(send, url, "Test message from Disc Ripper. Discord notifications work.", None)
+        except Exception:
+            result = notify.Sent(0)
+        if result.ok:
+            text = "Sent."
+        elif result.status == 0:
+            text = "Couldn't reach Discord."
+        else:
+            text = f"Discord said: {result.status}"
+    return HTMLResponse(f'<span id="discord-test-result" class="hint">{html.escape(text)}</span>')
 
 
 @router.post("/settings/password")

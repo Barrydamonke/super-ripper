@@ -183,6 +183,12 @@ async def run_scan_video(ctx: runner.JobContext) -> None:
     )
     log.info("video: scanned %r on %s: %d titles, held=%s", label, ctx.drive_id, len(scan.titles), reasons)
     main = titles.main_title(scan.titles)
+    held_hook = getattr(ctx.services, "disc_held", None)
+    if reasons and held_hook is not None and reasons != ["Hold pressed"]:  # (the owner pressed Hold: no news)
+        try:
+            await held_hook(ctx.drive_id, label, reasons, ctx.job_id)
+        except Exception:
+            log.exception("video: telling about the held disc on %s failed", ctx.drive_id)
     if not reasons:
         await ctx.services.start_video_rip(ctx.drive_id, fp, main=main.number, extras=[], again=False,
                                           scan_job_id=ctx.job_id)

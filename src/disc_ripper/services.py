@@ -14,11 +14,13 @@ import math
 import os
 import shutil
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from . import notify
 from . import cd_rips, cdrip, coverart, db, drives, encodes, film_imports, filmimport, joblog, jobs, presets, prune, schedule_source, settings, titles, video_rips, videorip  # cdrip, videorip register handlers
 from .jellyfin import Jellyfin, RefreshDebouncer
 from .musicbrainz import MusicBrainz
@@ -41,6 +43,7 @@ FILM_CONFIRM_SECONDS = 300
 PRUNE_SECONDS = 24 * 3600
 SCAN_MISSING = "The rip's scan is missing, so its length can't be checked; can't encode."
 GUARD_TICK_SECONDS = 60
+NOTIFIED_KEEP = 500  # event keys remembered, so the same state is not posted twice
 SUMMARY_MIN_SECONDS = 5  # the dashboard summary is refreshed at most this often by progress ticks
 CD_BYTES_PER_SECOND = 176_400  # 44.1 kHz, 16-bit stereo
 FLAC_RATIO = 0.75  # generous: FLAC is usually 50-70% of the raw audio
@@ -138,6 +141,9 @@ class Services:
         self._summary_last_at = float("-inf")
         self._summary_trailing: asyncio.Task | None = None
         self._films_dirty = False
+        self.discord_send = notify.post_discord  # swappable (tests)
+        self.discord = notify.Notifier(lambda url, text, mention: self.discord_send(url, text, mention))
+        self._notified: OrderedDict[tuple, None] = OrderedDict()
 
     def jellyfin(self) -> Jellyfin | None:
         """A Jellyfin client from the current settings, or None if not configured."""
@@ -173,7 +179,154 @@ class Services:
                 await self.encodes_changed()
         except Exception:
             log.exception("encode: deleting raw rips after encode #%s failed", encode_id)
+        await self._tell(self._encode_events, encode_id, False)
         await filmimport.encode_done(self, encode_id)
+
+    # -- Discord ---------------------------------------------------------------
+
+    _DISCORD_KINDS = {  # kind -> (toggle, emoji, may ping)
+        "problem": ("discord_problems", "\u274c", True),
+        "needs_you": ("discord_needs_you", "\u270b", True),
+        "finished": ("discord_film_finished", "\u2705", False),
+        "step": ("discord_every_step", "\u2139\ufe0f", False),
+    }
+
+    def notify_event(self, kind: str, text: str, key: tuple | None = None) -> None:
+        """Queue a Discord message for an event, if the webhook is set and that kind is switched on. A key that was
+        already posted is skipped. Never blocks and never raises. Call it on the event loop."""
+        try:
+            toggle, emoji, may_ping = self._DISCORD_KINDS[kind]
+            conn = db.connect(self.config.db_path)
+            try:
+                url = settings.get(conn, "discord_webhook_url")
+                if not url or not settings.get(conn, toggle):
+                    return
+                mention = settings.get(conn, "discord_mention") if may_ping else None
+            finally:
+                conn.close()
+            if key is not None:
+                if key in self._notified:
+                    return
+                self._notified[key] = None
+                while len(self._notified) > NOTIFIED_KEEP:
+                    self._notified.popitem(last=False)
+            self.discord.post(url, f"{emoji} {text}", mention)
+        except Exception:
+            log.exception("discord: queueing a message failed")
+
+    @staticmethod
+    def _drive_name(conn, drive_id: str) -> str:
+        row = conn.execute("SELECT label, vendor, model FROM drives WHERE id = ?", (drive_id,)).fetchone()
+        if row is None:
+            return "A drive"
+        return row["label"] or f"{row['vendor']} {row['model']}".strip() or drive_id
+
+    async def _tell(self, describe, *args) -> None:
+        """Run describe(conn, *args) -> [(kind, text, key)] in a thread and queue what it returns."""
+        try:
+            events = await asyncio.to_thread(self._db, describe, *args)
+        except Exception:
+            log.exception("discord: describing an event failed")
+            return
+        for kind, text, key in events:
+            self.notify_event(kind, text, key)
+
+    def _job_events(self, conn, job_id: int, retry_planned: bool) -> list[tuple[str, str, tuple | None]]:
+        """What a job that just ended is worth telling Discord: (kind, text, key) each."""
+        from .web.dashboard_routes import job_names
+
+        row = jobs.get(conn, job_id)
+        if row is None or row["kind"] not in ("scan_video", "rip_title", "rip_cd"):
+            return []
+        drive = self._drive_name(conn, row["drive_id"])
+        name = job_names(conn, [row])[job_id]
+        if row["state"] == "failed":
+            if retry_planned:  # it will be tried again: say something only if that fails too
+                return []
+            if self.runner.is_wedged(row["drive_id"]):
+                return [("problem", f"{drive} is stuck (its program would not stop). Take the disc out. Was: {name}.",
+                         ("wedged", job_id))]
+            error = " ".join((row["error"] or "").split())[:200]
+            return [("problem", f"{drive}: {name} failed. {error}".strip(), ("job_failed", job_id))]
+        if row["state"] != "done":
+            return []
+        if row["kind"] == "rip_cd":
+            return [("step", f"{drive}: ripped {name}.", ("cd_done", job_id))]
+        if row["kind"] == "rip_title":
+            rip_id = json.loads(row["params"]).get("rip_id")
+            rip = conn.execute("SELECT state FROM video_rips WHERE rip_id = ?", (rip_id,)).fetchone()
+            if rip is not None and rip["state"] == "ripped":
+                return [("step", f"{drive}: ripped {film_imports.rip_name(conn, rip_id) or 'a disc'}.",
+                         ("rip_done", rip_id))]
+        return []
+
+    def _encode_events(self, conn, encode_id: int, started: bool) -> list[tuple[str, str, tuple | None]]:
+        row = encodes.get(conn, encode_id)
+        if row is None:
+            return []
+        name = film_imports.rip_name(conn, row["rip_id"]) or "a disc"
+        what = {"main": "main title", "extra": f"extra {row['title']}"}.get(row["role"], f"title {row['title']}")
+        if started:
+            return [("step", f"Encoding {name} ({what}).", ("encode_start", encode_id))]
+        if row["state"] == "failed":
+            error = " ".join((row["error"] or "").split())[:200]
+            return [("problem", f"Encode of {name} ({what}) failed. {error}".strip(), ("encode_failed", encode_id))]
+        if row["state"] == "done":
+            return [("step", f"Encoded {name} ({what}).", ("encode_done", encode_id))]
+        return []
+
+    async def encode_started(self, encode_id: int) -> None:
+        """The encode pool: an encode began."""
+        await self._tell(self._encode_events, encode_id, True)
+
+    def _space_events(self, conn, job_id: int, reason: str) -> list[tuple[str, str, tuple | None]]:
+        from .web.dashboard_routes import job_names
+
+        row = jobs.get(conn, job_id)
+        if row is None:
+            return []
+        return [("problem", f"{self._drive_name(conn, row['drive_id'])}: not enough space to start "
+                            f"{job_names(conn, [row])[job_id]}. {reason}", ("space", job_id))]
+
+    async def space_wait(self, job_id: int, reason: str) -> None:
+        """The runner: a job can't start for lack of space."""
+        await self._tell(self._space_events, job_id, reason)
+
+    def _held_events(self, conn, drive_id: str, label: str, reasons: list[str], scan_job_id: int):
+        return [("needs_you", f"{self._drive_name(conn, drive_id)}: {label or 'the disc'} is held: "
+                              f"{'; '.join(reasons)}.", ("held", scan_job_id))]
+
+    async def disc_held(self, drive_id: str, label: str, reasons: list[str], scan_job_id: int) -> None:
+        """A scanned disc did not start ripping and waits for the owner (a DVD that only waits out its decoy delay
+        rips by itself, so that is not news)."""
+        if reasons and not (len(reasons) == 1 and reasons[0].startswith(titles.DECOY_REASON + ":")):
+            await self._tell(self._held_events, drive_id, label, reasons, scan_job_id)
+
+    def film_event(self, conn, rip_id: int) -> None:
+        """A film import changed state (called by the import flow, on the loop)."""
+        try:
+            row = film_imports.get(conn, rip_id)
+            if row is None:
+                return
+            name = film_imports.rip_name(conn, rip_id) or f"rip #{rip_id}"
+            state = row["state"]
+            if state == "needs_identify":
+                self.notify_event("needs_you", f"{name}: pick which film this is.", ("needs_you", rip_id, state))
+            elif state == "needs_replace_ok":
+                self.notify_event("needs_you", f"{name} is already in Radarr: OK to replace it?",
+                                  ("needs_you", rip_id, state))
+            elif state == "failed":
+                if row["auto_retried"] == 1 and row["retry_due_at"]:
+                    return  # an automatic retry is planned: only a second failure is news
+                error = " ".join((row["error"] or "").split())[:200]
+                self.notify_event("problem", f"Import of {name} failed. {error}".strip(),
+                                  ("import_failed", rip_id, row["error"]))
+            elif state == "imported":
+                self.notify_event("finished", f"Imported: {name}", ("imported", rip_id, row["imported_at"]))
+            elif state == "in_jellyfin":
+                self.notify_event("finished", f"In Jellyfin: {name}", ("in_jellyfin", rip_id))
+        except Exception:
+            log.exception("discord: describing the import of rip #%s failed", rip_id)
 
     # -- audio CDs -------------------------------------------------------------
 
@@ -243,6 +396,8 @@ class Services:
         if job_id is not None:
             log.info("cd: queued rip #%s on %s", job_id, drive_id)
             self.wake(drive_id)
+            await self._tell(lambda conn: [("step", f"{self._drive_name(conn, drive_id)}: ripping an audio CD.",
+                                            ("cd_start", job_id))])
         await self.drive_changed(drive_id)
         return job_id
 
@@ -267,8 +422,13 @@ class Services:
         """An audio CD went in: remember it and, with auto-start on, queue its rip
         unless this disc was already ripped (filed or waiting for a look)."""
         row = await asyncio.to_thread(
-            self._db, lambda conn: conn.execute("SELECT disc_type FROM drives WHERE id = ?", (drive_id,)).fetchone()
+            self._db, lambda conn: conn.execute(
+                "SELECT disc_type, disc_label FROM drives WHERE id = ?", (drive_id,)).fetchone()
         )
+        if row is not None:
+            await self._tell(lambda conn: [(
+                "step", f"Disc inserted in {self._drive_name(conn, drive_id)}: "
+                        f"{row['disc_label'] or 'no label'} ({row['disc_type'] or 'unknown'}).", None)])
         if row is not None and row["disc_type"] in ("dvd", "bluray"):
             await self.enqueue_video_scan(drive_id, from_insert=True)
             return
@@ -437,6 +597,9 @@ class Services:
             return None
         log.info("video: queued rip #%s on %s", rip_id, drive_id)
         self.wake(drive_id)
+        await self._tell(lambda conn: [("step", f"{self._drive_name(conn, drive_id)}: ripping "
+                                                f"{film_imports.rip_name(conn, rip_id) or 'a disc'}.",
+                                        ("rip_start", rip_id))])
         await self.drive_changed(drive_id)
         return rip_id
 
@@ -975,7 +1138,8 @@ class Services:
         """The runner's hook: a job finished, or a queued one was cancelled. A rip_title job
         settles its rip once nothing of it is pending (ripped, move_failed or failed)."""
         rip_id = await asyncio.to_thread(self._db, self._settle_for_job, job_id)
-        await self._maybe_auto_retry(job_id)  # first: a pending retry keeps the import from starting
+        retrying = await self._maybe_auto_retry(job_id)  # first: a pending retry keeps the import from starting
+        await self._tell(self._job_events, job_id, retrying)
         if rip_id is not None:  # the disc may be complete now (its encodes finished before it)
             await filmimport.maybe_start(self, rip_id)
 
@@ -1026,9 +1190,10 @@ class Services:
         return jobs.enqueue(conn, row["drive_id"], row["kind"], params, needs_bytes=row["needs_bytes"],
                             uses_drive=bool(row["uses_drive"]), now=utc_now())
 
-    async def _maybe_auto_retry(self, job_id: int) -> None:
+    async def _maybe_auto_retry(self, job_id: int) -> bool:
+        """Plan an automatic retry if one is due; True when one is planned."""
         if not await asyncio.to_thread(self._db, self._plan_auto_retry, job_id):
-            return
+            return False
         row = await asyncio.to_thread(self._db, jobs.get, job_id)
         rip_id = json.loads(row["params"]).get("rip_id") if row["kind"] == "rip_title" else None
         if rip_id is not None:  # before any await: a concurrent readiness check must see the pending retry
@@ -1052,6 +1217,7 @@ class Services:
         task = asyncio.get_running_loop().create_task(later())
         self._auto_retries.add(task)
         task.add_done_callback(self._auto_retries.discard)
+        return True
 
     def _eject_target(self, conn, job_id: int) -> tuple[str, str] | None:
         """(drive_id, sr_name) if cancelling this job left its disc's rip finished: eject then."""
@@ -1335,6 +1501,7 @@ class Services:
             log.info("jobs: %d job(s) were running at the last stop; marked interrupted", count)
         await self._refresh_drives()
         self.encoder.start()
+        self.discord.start()
         try:
             await filmimport.resume_after_restart(self)
         except Exception:  # the loops must still start
@@ -1359,4 +1526,5 @@ class Services:
         self._tasks.clear()
         await self.runner.stop()
         await self.encoder.stop()
+        await self.discord.stop()
         self._loop = None

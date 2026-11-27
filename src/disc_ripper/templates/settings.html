@@ -30,6 +30,12 @@
         <input type="password" name="{{ d.key }}" value="" autocomplete="off"{% if secrets_set.get(d.key) %} placeholder="Set — leave blank to keep"{% endif %}>
       </label>
       {% if secrets_set.get(d.key) %}<div class="hint">Set — leave blank to keep.</div>{% endif %}
+      {% if d.key == "discord_webhook_url" %}
+      <div>
+        <button type="button" hx-post="/settings/discord-test" hx-include="[name='discord_webhook_url']" hx-target="#discord-test-result" hx-swap="outerHTML">Send test message</button>
+        <span id="discord-test-result" class="hint"></span>
+      </div>
+      {% endif %}
     {% else %}
       <label>{{ d.label }}{% if d.unit %} ({{ d.unit }}){% endif %}
         <input type="text" name="{{ d.key }}" value="{{ values[d.key] }}"{% if d.kind in ("int", "float") %} inputmode="decimal"{% endif %}>

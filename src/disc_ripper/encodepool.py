@@ -524,6 +524,12 @@ class EncodePool:
         encode_id = row["id"]
         self.space.invalidate()  # it is about to write into /work
         await self.notify()
+        hook = getattr(self.services, "encode_started", None)
+        if hook is not None:
+            try:
+                await hook(encode_id)
+            except Exception:
+                log.exception("encodes: telling about the start of #%s failed", encode_id)
         log.info("encodes: started #%s (%s)", encode_id, row["preset_name"])
         ctx = JobContext(self, encode_id, "", {}, log=joblog.JobLog(self._log_path(encode_id)))
         ctx.log.write(f"encode #{encode_id} ({row['preset_name']}) started: {row['source']}")

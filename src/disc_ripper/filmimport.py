@@ -105,6 +105,9 @@ class Flow:
     def set(self, **fields) -> None:
         film_imports.update(self.conn, self.rip_id, utc_now(), **fields)
         self.services.films_changed()
+        hook = getattr(self.services, "film_event", None)
+        if hook is not None and "state" in fields:
+            hook(self.conn, self.rip_id)
 
     async def call(self, name: str, *args, **kwargs):
         return await asyncio.to_thread(getattr(self.client, name), *args, **kwargs)
@@ -881,6 +884,9 @@ async def _confirm_one(services, rip_id: int, now: datetime) -> None:
             return
         film_imports.update(conn, rip_id, utc_now(), state="in_jellyfin", message="")
         services.films_changed()
+        hook = getattr(services, "film_event", None)
+        if hook is not None:
+            hook(conn, rip_id)
         jlog.write(f"{'Jellyfin has the film' if client else '24 hours passed'}; deleted {folder}")
     finally:
         conn.close()

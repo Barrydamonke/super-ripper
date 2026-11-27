@@ -367,6 +367,7 @@ class JobRunner:
             if job["state"] != "waiting_space" or job["message"] != reason:
                 await self.db(jobs.wait_space, job["id"], reason)
                 await self.notify(drive_id)
+                await self._tell_space(job["id"], reason)
             await self._wait(drive_id, self.recheck_seconds)
             return
         if not started:
@@ -429,6 +430,16 @@ class JobRunner:
             f"finished: {state}" + (f" — {error}" if error else ""))
         await self._ended(job_id)
         await self.notify(drive_id)
+
+    async def _tell_space(self, job_id: int, reason: str) -> None:
+        """Let the services know a job can't start for lack of space. Must never stop the worker."""
+        hook = getattr(self.services, "space_wait", None)
+        if hook is None:
+            return
+        try:
+            await hook(job_id, reason)
+        except Exception:
+            log.exception("jobs: telling about the space wait of #%s failed", job_id)
 
     async def _ended(self, job_id: int) -> None:
         """Tell the services a job reached a final state (e.g. to settle a video rip)."""
