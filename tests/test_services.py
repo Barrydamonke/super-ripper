@@ -73,6 +73,8 @@ def test_drive_changed_publishes_card(config, add_sg):
             name, html = await sub.queue.get()
             assert name == f"drive-{services.drive_key('serial:A')}"
             assert "BD-RE WH16NS40" in html
+            name, _ = await sub.queue.get()
+            assert name == "summary"
             name, html = await sub.queue.get()
             assert name == "guard"
 

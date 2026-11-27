@@ -177,9 +177,9 @@ def test_event_stream_initial_burst(dash):
     assert chunks[0].startswith("event: guard\n")
     assert chunks[1].startswith(f"event: drive-{KEY}\n")
     # a reconnecting browser also gets the Encoding panel and the Films list
-    assert [c.split("\n")[0] for c in chunks[2:]] == ["event: encodes", "event: films"]
+    assert [c.split("\n")[0] for c in chunks[2:]] == ["event: encodes", "event: films", "event: summary"]
     assert "Nothing is encoding" in chunks[2]
-    assert len(chunks) == 4
+    assert len(chunks) == 5
     assert svc.broker.subscriber_count == 0
 
 

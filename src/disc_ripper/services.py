@@ -938,6 +938,7 @@ class Services:
                 continue
             if html is not None:
                 self.broker.publish("films", html)
+            await self.summary_changed()
 
     async def encodes_changed(self, progress_only: bool = False) -> None:
         """Publish the Films list and the Encoding panel. A progress tick refreshes the panel only:
@@ -948,6 +949,8 @@ class Services:
             html = await asyncio.to_thread(render)
             if html is not None:
                 self.broker.publish(name, html)
+        if not progress_only:
+            await self.summary_changed()
 
     def _settle_for_job(self, conn, job_id: int) -> int | None:
         row = jobs.get(conn, job_id)
@@ -1183,10 +1186,25 @@ class Services:
         finally:
             conn.close()
 
+    def _render_summary(self) -> str:
+        from .web.dashboard_routes import render_summary
+
+        return self._db(render_summary, datetime.now().astimezone(), self.runner.is_wedged)
+
+    async def summary_changed(self) -> None:
+        """Publish the run summary (a few aggregate queries). Never raises: it rides on other updates."""
+        if not self.broker.subscriber_count:
+            return
+        try:
+            self.broker.publish("summary", await asyncio.to_thread(self._render_summary))
+        except Exception:
+            log.exception("summary: publishing the run summary failed")
+
     async def drive_changed(self, drive_id: str) -> None:
         html = await asyncio.to_thread(self._render_drive, drive_id)
         if html is not None:
             self.broker.publish(f"drive-{drive_key(drive_id)}", html)
+        await self.summary_changed()
 
     async def guard_changed(self) -> None:
         self.broker.publish("guard", await asyncio.to_thread(self._render_guard))

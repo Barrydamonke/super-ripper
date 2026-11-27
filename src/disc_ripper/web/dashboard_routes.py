@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
-from .. import busy, cd_rips, db, drives, film_imports, joblog, jobs, makemkv, presets, schedule_source, settings, video_rips
+from .. import busy, cd_rips, db, drives, film_imports, joblog, jobs, makemkv, presets, schedule_source, settings, summary, video_rips
 from .. import titles as titles_mod
 from ..cdtoc import musicbrainz_disc_id
 from ..clock import utc_now
@@ -185,6 +185,13 @@ def render_drive_card(
     )
 
 
+def render_summary(conn: sqlite3.Connection, now: datetime, drive_wedged=None) -> str:
+    wedged = set()
+    if drive_wedged:
+        wedged = {r["id"] for r in drives.list_drives(conn) if r["present"] and r["enabled"] and drive_wedged(r["id"])}
+    return templates.get_template("_run_summary.html").render(summary=summary.run_summary(conn, now, wedged))
+
+
 def render_guard(conn: sqlite3.Connection, now: datetime) -> str:
     cached = schedule_source.load_cached(conn)
     today = cached.entries[now.weekday()] if cached else None
@@ -243,7 +250,8 @@ def _dashboard_sync(conn, config, dvd_wait_pending=None, drive_wedged=None) -> d
     ]
     from .films_routes import render_encodes
 
-    return {"cards": cards, "guard_html": render_guard(conn, now), "encodes_html": render_encodes(conn),
+    return {"cards": cards, "guard_html": render_guard(conn, now),
+            "summary_html": render_summary(conn, now, drive_wedged), "encodes_html": render_encodes(conn),
             "default_minutes": DEFAULT_TEST_MINUTES, "show_test_jobs": settings.get(conn, "show_test_jobs")}
 
 
@@ -529,6 +537,7 @@ async def event_stream(svc: Services, request) -> AsyncIterator[str]:
             yield format_sse(f"drive-{card['key']}", card["html"])
         yield format_sse("encodes", burst["encodes_html"])
         yield format_sse("films", burst["films_html"])
+        yield format_sse("summary", burst["summary_html"])
         while not sub.dropped and not await request.is_disconnected():
             try:
                 name, data = await asyncio.wait_for(sub.queue.get(), KEEPALIVE_SECONDS)

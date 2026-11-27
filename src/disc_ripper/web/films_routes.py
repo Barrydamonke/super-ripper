@@ -312,8 +312,12 @@ def _preset_error(conn, preset: str) -> str | None:
 async def films_page(request: Request):
     await _refresh_bin_days(request)
     await _refresh_roots(request)
+    from .dashboard_routes import render_summary
+
     html = await asyncio.to_thread(_with_conn, request, render_films)
-    return templates.TemplateResponse(request, "films.html", {"films_html": html})
+    summary_html = await asyncio.to_thread(
+        _with_conn, request, render_summary, datetime.now().astimezone(), request.app.state.services.runner.is_wedged)
+    return templates.TemplateResponse(request, "films.html", {"films_html": html, "summary_html": summary_html})
 
 
 @router.post("/films/encode")
