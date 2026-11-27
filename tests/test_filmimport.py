@@ -786,3 +786,94 @@ def test_manual_retry_resets_the_automatic_retry(config, setup, tmp_path):
         assert row_of(setup, rip)["auto_retried"] == 0
 
     asyncio.run(go())
+
+
+def _fail_unreachable(config, setup, tmp_path):
+    rip, _ = make_rip(setup, config)
+    services, fake = services_with(config, tmp_path)
+    fake.fail_once.add("command")
+    asyncio.run(filmimport.run_import(services, rip))
+    return rip, services, fake
+
+
+def test_choose_film_resets_the_automatic_retry(config, setup, tmp_path):
+    rip, services, fake = _fail_unreachable(config, setup, tmp_path)
+    assert row_of(setup, rip)["auto_retried"] == 1
+    with setup:
+        setup.execute("UPDATE film_imports SET state = 'needs_identify' WHERE rip_id = ?", (rip,))
+    assert asyncio.run(filmimport.choose_film(services, rip, "137106")) is None
+    row = row_of(setup, rip)
+    assert row["auto_retried"] == 0 and row["retry_due_at"] is None
+
+
+def test_undo_resets_the_automatic_retry(config, setup, tmp_path):
+    from disc_ripper import filmundo
+    rip, _ = make_rip(setup, config)
+    services, fake = services_with(config, tmp_path)
+    asyncio.run(filmimport.run_import(services, rip))
+    assert row_of(setup, rip)["state"] == "imported"
+    with setup:
+        setup.execute("UPDATE film_imports SET auto_retried = 2 WHERE rip_id = ?", (rip,))
+    asyncio.run(filmundo.undo(services, rip))
+    assert row_of(setup, rip)["auto_retried"] == 0
+
+
+def test_automatic_retry_does_nothing_unless_planned(config, setup, tmp_path):
+    rip, services, fake = _fail_unreachable(config, setup, tmp_path)
+    with setup:
+        setup.execute("UPDATE film_imports SET auto_retried = 0 WHERE rip_id = ?", (rip,))
+    assert asyncio.run(filmimport.retry_import(services, rip, automatic=True)) == "Nothing to retry."
+    assert row_of(setup, rip)["state"] == "failed"
+
+
+def test_due_time_is_not_pushed_back_by_other_updates(config, setup, tmp_path):
+    rip, services, fake = _fail_unreachable(config, setup, tmp_path)
+
+    async def go():
+        row = row_of(setup, rip)
+        film_imports.update(setup, rip, "2999-01-01T00:00:00+00:00", message="refused")
+        await filmimport.sweep_ready(services, now=_later(row, 6))
+        await asyncio.gather(*services._import_tasks)
+        assert row_of(setup, rip)["state"] == "imported"
+
+    asyncio.run(go())
+
+
+def test_sweep_does_not_queue_the_same_retry_twice(config, setup, tmp_path):
+    rip, services, fake = _fail_unreachable(config, setup, tmp_path)
+
+    async def go():
+        row = row_of(setup, rip)
+        calls = []
+        real = filmimport.retry_import
+
+        async def slow(services, rip_id, **kw):
+            calls.append(rip_id)
+            await asyncio.sleep(0.05)
+            return await real(services, rip_id, **kw)
+
+        filmimport.retry_import, saved = slow, real
+        try:
+            for _ in range(3):
+                await filmimport.sweep_ready(services, now=_later(row, 6))
+            await asyncio.gather(*services._import_tasks)
+        finally:
+            filmimport.retry_import = saved
+        assert calls == [rip]
+        assert not services._auto_retrying
+
+    asyncio.run(go())
+
+
+def test_no_automatic_retry_when_the_folder_is_gone(config, setup, tmp_path):
+    rip, services, fake = _fail_unreachable(config, setup, tmp_path)
+
+    async def go():
+        import shutil
+        row = row_of(setup, rip)
+        shutil.rmtree(config.downloads_dir / str(rip))
+        await filmimport.sweep_ready(services, now=_later(row, 6))
+        await asyncio.gather(*services._import_tasks)
+        assert row_of(setup, rip)["state"] == "failed"
+
+    asyncio.run(go())

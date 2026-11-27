@@ -127,6 +127,7 @@ class Services:
         self._schedule_error: str | None = None
         self._import_locks: dict[int, asyncio.Lock] = {}
         self._import_tasks: set[asyncio.Task] = set()
+        self._auto_retrying: set[int] = set()  # rips with an automatic import retry queued or running
         self.dvd_decoy_wait: float = DVD_DECOY_WAIT_SECONDS
         self._dvd_waits: dict[str, asyncio.Task] = {}  # drive id -> its pending DVD wait
         self.auto_retry_wait: float = AUTO_RETRY_SECONDS

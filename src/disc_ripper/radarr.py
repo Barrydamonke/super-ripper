@@ -110,8 +110,10 @@ class Radarr:
                 raise RadarrError(f"Radarr took too long to answer {path}. It may be busy; press Retry.",
                                   unreachable=True) from None
             raise RadarrError(f"Radarr didn't answer at {self._shown_url}", unreachable=True) from None
-        except (ConnectionError, OSError, ValueError, http.client.HTTPException):
+        except (ConnectionError, OSError, http.client.HTTPException):
             raise RadarrError(f"Radarr didn't answer at {self._shown_url}", unreachable=True) from None
+        except ValueError:  # a malformed address: waiting won't help
+            raise RadarrError(f"Radarr didn't answer at {self._shown_url}") from None
         if not raw:
             return None
         try:

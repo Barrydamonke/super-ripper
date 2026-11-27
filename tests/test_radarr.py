@@ -254,3 +254,9 @@ def test_radarr_error_says_whether_it_was_unreachable(exc, unreachable):
     with pytest.raises(RadarrError) as caught:
         _client_failing_with(exc).lookup("x")
     assert caught.value.unreachable is unreachable
+
+
+def test_a_malformed_url_is_not_unreachable():
+    with pytest.raises(RadarrError) as caught:
+        _client_failing_with(ValueError("unknown url type"))._call("GET", "/x")
+    assert caught.value.unreachable is False

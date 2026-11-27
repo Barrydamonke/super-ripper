@@ -49,7 +49,7 @@
 
 {% set imp = rip.imp %}
 {% if rip.starting %}
-  <p class="hint import-state">Working on it...</p>
+  <p class="hint import-state">{% if imp and imp.state == "failed" %}Queued for retry.{% else %}Working on it...{% endif %}</p>
 {% elif not imp and rip.failed_title is not none %}
   <div class="import-state import-blocked">
     <p class="error">{% if rip.failed_title[1] == "rip" %}Title {{ rip.failed_title[0] }} didn't rip. Retry it on the drive's card, or import without it.{% elif rip.failed_interrupted %}Title {{ rip.failed_title[0] }}'s encode was interrupted. Retry it below, or import without it.{% else %}Title {{ rip.failed_title[0] }}'s encode failed. Retry it below, or import without it.{% endif %}

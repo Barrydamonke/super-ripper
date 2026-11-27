@@ -446,3 +446,15 @@ def test_retry_all_retries_each_failed_import_one_at_a_time(radarr, monkeypatch)
         time.sleep(0.02)
     wait_for(conn, rips[-1], ("imported", "failed", "needs_identify", "waiting_other", "needs_replace_ok"))
     assert seen == sorted(rips) and max(overlap) == 1
+
+
+def test_rows_claimed_by_retry_all_show_queued(radarr):
+    from disc_ripper.web import films_routes
+    client, conn, config, fake = radarr
+    rip = film_rip(conn, config)
+    set_row(conn, rip, state="failed", step="import", error="boom")
+    films_routes._STARTING.add(rip)
+    try:
+        assert "Queued for retry" in client.get("/films").text
+    finally:
+        films_routes._STARTING.discard(rip)
