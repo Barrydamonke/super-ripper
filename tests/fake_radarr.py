@@ -56,7 +56,7 @@ class FakeRadarr:
             self.fail_once.discard(name)
             if self.on_call:
                 self.on_call(method, path, "Radarr didn't answer at http://radarr.test")
-            raise RadarrError("Radarr didn't answer at http://radarr.test")
+            raise RadarrError("Radarr didn't answer at http://radarr.test", unreachable=True)
         if self.on_call:
             self.on_call(method, path, "ok")
 

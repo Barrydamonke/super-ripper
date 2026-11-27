@@ -703,3 +703,86 @@ def test_import_anyway_banner_needs_radarr(config, setup):
     assert "Import anyway" not in films_routes.render_films(setup)
     _radarr_on(setup)
     assert "Import anyway" in films_routes.render_films(setup)
+
+
+# -- automatic retry when Radarr was unreachable (B5) ----------------------------------------
+
+
+def _later(row, minutes):
+    from datetime import datetime, timedelta
+    return datetime.fromisoformat(row["updated_at"]) + timedelta(minutes=minutes)
+
+
+def test_unreachable_failure_plans_one_automatic_retry(config, setup, tmp_path):
+    rip, _ = make_rip(setup, config)
+    services, fake = services_with(config, tmp_path)
+    fake.fail_once.add("command")
+    asyncio.run(filmimport.run_import(services, rip))
+    row = row_of(setup, rip)
+    assert row["state"] == "failed" and row["auto_retried"] == 1
+    assert "Radarr was unreachable; retrying automatically at " in row["error"]
+
+
+def test_other_failures_are_not_retried_automatically(config, setup, tmp_path):
+    rip, _ = make_rip(setup, config, encode=False)
+    services, fake = services_with(config, tmp_path)
+    asyncio.run(filmimport.run_import(services, rip))
+    row = row_of(setup, rip)
+    assert row["state"] == "failed" and row["auto_retried"] == 0
+    assert "retrying automatically" not in row["error"]
+
+
+def test_sweep_retries_once_after_five_minutes_and_resets_on_success(config, setup, tmp_path):
+    async def go():
+        rip, _ = make_rip(setup, config)
+        services, fake = services_with(config, tmp_path)
+        fake.fail_once.add("command")
+        await filmimport.run_import(services, rip)
+        row = row_of(setup, rip)
+        await filmimport.sweep_ready(services, now=_later(row, 4))  # not due yet
+        await asyncio.gather(*services._import_tasks)
+        assert row_of(setup, rip)["state"] == "failed"
+        await filmimport.sweep_ready(services, now=_later(row, 5))
+        await asyncio.gather(*services._import_tasks)
+        done = row_of(setup, rip)
+        assert done["state"] == "imported", done["error"]
+        assert done["auto_retried"] == 0
+
+    asyncio.run(go())
+
+
+def test_second_unreachable_failure_is_not_retried_again(config, setup, tmp_path):
+    async def go():
+        rip, _ = make_rip(setup, config)
+        services, fake = services_with(config, tmp_path)
+        fake.fail_once.add("command")
+        await filmimport.run_import(services, rip)
+        row = row_of(setup, rip)
+        fake.fail_once.add("command_status")
+        fake.fail_once.add("command")
+        await filmimport.sweep_ready(services, now=_later(row, 6))
+        await asyncio.gather(*services._import_tasks)
+        again = row_of(setup, rip)
+        assert again["state"] == "failed" and again["auto_retried"] == 2
+        assert "retrying automatically" not in again["error"]
+        calls = len(fake.calls)
+        await filmimport.sweep_ready(services, now=_later(again, 60))
+        await asyncio.gather(*services._import_tasks)
+        assert len(fake.calls) == calls
+
+    asyncio.run(go())
+
+
+def test_manual_retry_resets_the_automatic_retry(config, setup, tmp_path):
+    async def go():
+        rip, _ = make_rip(setup, config)
+        services, fake = services_with(config, tmp_path)
+        fake.fail_once.add("command")
+        await filmimport.run_import(services, rip)
+        fake.fail_once.add("command")
+        assert await filmimport.retry_import(services, rip) is None  # fails again; a new streak
+        assert row_of(setup, rip)["auto_retried"] == 1
+        assert await filmimport.retry_import(services, rip) is None
+        assert row_of(setup, rip)["auto_retried"] == 0
+
+    asyncio.run(go())

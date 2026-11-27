@@ -21,6 +21,7 @@ POLL_SECONDS = 5.0
 IMPORT_TIMEOUT_SECONDS = 600.0
 FOLDER_MOVE_POLL_SECONDS = 2.0
 FOLDER_MOVE_TIMEOUT_SECONDS = 120.0
+AUTO_RETRY_MINUTES = 5  # wait this long before retrying an import that failed with Radarr unreachable
 FOLDER_MOVE_FAILED = "Radarr didn't finish moving the film's folder."
 BUSY = "Busy, try again in a moment."
 CONFIRM_HOURS = 24
@@ -124,7 +125,13 @@ class Flow:
             if not isinstance(exc, (RadarrError, FlowError, OSError)):
                 log.exception("film import: rip #%s failed at %s", self.rip_id, step)
             self.log.write(f"FAILED at {step}: {reason}")
-            self.set(state="failed", error=reason, step=step)
+            extra = {}
+            row = self.row()
+            if isinstance(exc, RadarrError) and exc.unreachable and row is not None and not row["auto_retried"]:
+                due = datetime.now().astimezone() + timedelta(minutes=AUTO_RETRY_MINUTES)
+                reason += f" Radarr was unreachable; retrying automatically at {due:%H:%M}."
+                extra = {"auto_retried": 1}  # planned; sweep_ready runs it once the time has passed
+            self.set(state="failed", error=reason, step=step, **extra)
 
     async def _step_identify(self) -> None:
         info = self.conn.execute(
@@ -399,7 +406,7 @@ class Flow:
         return out
 
     async def _step_done(self) -> None:
-        self.set(state="imported", imported_at=utc_now(), message="", error=None)
+        self.set(state="imported", imported_at=utc_now(), message="", error=None, auto_retried=0)
         self.log.write("done")
         if self.services.jellyfin() is not None:
             self.services.refresher.trigger()
@@ -577,8 +584,9 @@ async def run_import(services, rip_id: int) -> None:
     await _locked(services, rip_id, lambda: _run(services, rip_id, "identify"))
 
 
-async def retry_import(services, rip_id: int) -> str | None:
-    """Resume a failed import at the step that failed. Returns a message when it can't."""
+async def retry_import(services, rip_id: int, *, automatic: bool = False) -> str | None:
+    """Resume a failed import at the step that failed. Returns a message when it can't.
+    A manual retry starts a new failure streak (the automatic retry is available again); the automatic one is used up."""
     async def work():
         conn = db.connect(services.config.db_path)
         try:
@@ -593,6 +601,7 @@ async def retry_import(services, rip_id: int) -> str | None:
         after_claim = STEPS.index(start) > STEPS.index("claim")
 
         async def before(flow: Flow):
+            flow.set(auto_retried=2 if automatic else 0)
             if after_claim:  # the one-import-per-film claim was released when this rip failed
                 if not film_imports.claim(flow.conn, rip_id, row["tmdb_id"], utc_now()):
                     flow.set(state="waiting_other", message=OTHER_IMPORTING)
@@ -739,11 +748,27 @@ async def encode_done(services, encode_id: int) -> None:
         await maybe_start(services, rip_id)
 
 
-async def sweep_ready(services) -> None:
+async def _auto_retry(services, rip_ids: list[int]) -> None:
+    """The planned automatic retries, one at a time."""
+    for rip_id in rip_ids:
+        try:
+            await retry_import(services, rip_id, automatic=True)
+        except Exception:
+            log.exception("film import: rip #%s automatic retry crashed", rip_id)
+
+
+async def sweep_ready(services, now: datetime | None = None) -> None:
     """Start the import of every film rip that is ready but has no import yet (a missed trigger: an
-    encode that failed, a restart, Radarr set up later). One query, then a readiness check each."""
+    encode that failed, a restart, Radarr set up later). One query, then a readiness check each.
+    Also runs the automatic retry of imports that failed with Radarr unreachable, once it is due."""
     if services.radarr() is None:
         return
+    cutoff = ((now or datetime.now(timezone.utc)) - timedelta(minutes=AUTO_RETRY_MINUTES)).isoformat(timespec="seconds")
+    due = await asyncio.to_thread(services._db, lambda conn: [r["rip_id"] for r in conn.execute(
+        "SELECT rip_id FROM film_imports WHERE state = 'failed' AND auto_retried = 1 AND updated_at <= ? "
+        "ORDER BY rip_id", (cutoff,))])
+    if due:
+        _spawn(services, _auto_retry(services, due), "film import auto retry")
 
     def find(conn):
         pending = _retry_pending(services)

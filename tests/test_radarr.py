@@ -233,3 +233,24 @@ def test_timeout_message():
     c, _ = client({("GET", "/api/v3/rootfolder"): ConnectionRefusedError()})
     with pytest.raises(RadarrError, match="didn't answer"):
         c.root_folders()
+
+
+def _client_failing_with(exc):
+    def fetch(method, url, headers, body, timeout):
+        raise exc
+
+    return Radarr("http://radarr.test", "k", fetch=fetch)
+
+
+@pytest.mark.parametrize("exc,unreachable", [
+    (ConnectionRefusedError(), True),
+    (TimeoutError(), True),
+    (urllib.error.URLError(OSError("dns")), True),
+    (radarr.HttpStatusError(503, b""), True),
+    (radarr.HttpStatusError(404, b""), False),
+    (radarr.HttpStatusError(401, b""), False),
+])
+def test_radarr_error_says_whether_it_was_unreachable(exc, unreachable):
+    with pytest.raises(RadarrError) as caught:
+        _client_failing_with(exc).lookup("x")
+    assert caught.value.unreachable is unreachable

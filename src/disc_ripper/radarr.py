@@ -23,7 +23,12 @@ Fetcher = Callable[[str, str, dict[str, str], "bytes | None", float], bytes]
 
 
 class RadarrError(Exception):
-    pass
+    """`unreachable`: Radarr could not be reached or was failing (no connection, a timeout, an HTTP 5xx), so
+    the same call may well work a few minutes later. A refusal (4xx) or a logic error is not."""
+
+    def __init__(self, message: str = "", unreachable: bool = False):
+        super().__init__(message)
+        self.unreachable = unreachable
 
 
 class HttpStatusError(Exception):
@@ -99,13 +104,14 @@ class Radarr:
             if exc.status == 401:
                 raise RadarrError("Radarr refused the API key") from None
             detail = _body_message(exc.body)
-            raise RadarrError(f"Radarr: {exc.status} {detail}".rstrip()) from None
+            raise RadarrError(f"Radarr: {exc.status} {detail}".rstrip(), unreachable=exc.status >= 500) from None
         except (TimeoutError, urllib.error.URLError) as exc:
             if isinstance(exc, TimeoutError) or isinstance(exc.reason, TimeoutError):
-                raise RadarrError(f"Radarr took too long to answer {path}. It may be busy; press Retry.") from None
-            raise RadarrError(f"Radarr didn't answer at {self._shown_url}") from None
+                raise RadarrError(f"Radarr took too long to answer {path}. It may be busy; press Retry.",
+                                  unreachable=True) from None
+            raise RadarrError(f"Radarr didn't answer at {self._shown_url}", unreachable=True) from None
         except (ConnectionError, OSError, ValueError, http.client.HTTPException):
-            raise RadarrError(f"Radarr didn't answer at {self._shown_url}") from None
+            raise RadarrError(f"Radarr didn't answer at {self._shown_url}", unreachable=True) from None
         if not raw:
             return None
         try:

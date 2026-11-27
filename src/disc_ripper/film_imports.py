@@ -10,7 +10,7 @@ from . import settings
 _COLUMNS = {
     "state", "step", "candidates", "tmdb_id", "movie_id", "title", "year", "root_folder", "encode_id", "replace",
     "old_path", "old_folder", "recycled_path", "new_path", "extras", "message", "error", "imported_at",
-    "added_by_us", "prev_monitored",
+    "added_by_us", "prev_monitored", "auto_retried",
 }
 _JSON_COLUMNS = {"candidates", "replace", "extras"}
 

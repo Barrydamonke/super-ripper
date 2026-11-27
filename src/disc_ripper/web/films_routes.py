@@ -221,7 +221,8 @@ def films_context(conn: sqlite3.Connection, *, now: datetime | None = None, erro
         })
     recent = [imports[r["rip_id"]] for r in film_imports.recent(conn)]
     return {"active": _active_rows(conn), **_panel_extras(conn), "rips": rips, "presets": [c for c in presets.choices(conn) if c[0] != "off"],
-            "recent": recent, "radarr_set_up": _radarr_set_up(conn), "no_radarr": filmimport.NO_RADARR,
+            "recent": recent, "failed_imports": sum(1 for r in import_rows if r["state"] == "failed"),
+            "radarr_set_up": _radarr_set_up(conn), "no_radarr": filmimport.NO_RADARR,
             "jellyfin_set_up": _jellyfin_set_up(conn),
             "root_options": filmimport.root_options(_ROOTS["roots"], filmimport.default_root(conn)),
             "error": error, "notice": notice, "oob": oob}
@@ -603,6 +604,35 @@ async def import_retry(request: Request, rip_id: int = Form(...)):
     if refusal:
         return await _respond(request, error=refusal, status_code=409)
     _start(request, rip_id, lambda s: filmimport.retry_import(s, rip_id))
+    return await _respond(request)
+
+
+@router.post("/films/import/retry-all")
+async def import_retry_all(request: Request):
+    """Retry every failed import, one at a time, through the same path as the Retry button."""
+    services = _services(request)
+    if services.radarr() is None:
+        return await _respond(request, error=filmimport.NO_RADARR, status_code=409)
+    failed = await asyncio.to_thread(services._db, lambda conn: [r["rip_id"] for r in conn.execute(
+        "SELECT rip_id FROM film_imports WHERE state = 'failed' ORDER BY rip_id")])
+    claimed = [rip_id for rip_id in failed if _claim(services, rip_id) is None]
+    if claimed:
+        async def run() -> None:
+            try:
+                for rip_id in claimed:
+                    try:
+                        await filmimport.retry_import(services, rip_id)
+                    except Exception:
+                        log.exception("film import: rip #%s retry crashed", rip_id)
+                    finally:
+                        _STARTING.discard(rip_id)
+                        services.films_changed()
+            finally:
+                for rip_id in claimed:
+                    _STARTING.discard(rip_id)
+
+        filmimport._spawn(services, run(), "film import retry all")
+        services.films_changed()
     return await _respond(request)
 
 
