@@ -800,3 +800,33 @@ def test_recent_rows_show_the_name(dash):
     _video_job(conn, "rip_title", {"rip_id": 7, "title": 0, "role": "main"}, "done")
     html = _card(client, conn)
     assert "THE_MATRIX" in html.split("Recent:")[1]
+
+
+def test_queued_main_title_says_main_title_once(dash):
+    client, conn = dash
+    _video_job(conn, "rip_title", {"rip_id": 7, "title": 0, "role": "main"}, "queued")
+    assert _card(client, conn).count("(main title)") == 1
+
+
+def test_job_names_roles(dash):
+    _, conn = dash
+    rows = []
+    for params in ({"role": "title", "title": 2}, {"role": "extra", "title": 4}, {"role": "extra"}):
+        job = _video_job(conn, "rip_title", {"rip_id": 7, **params}, "queued")
+        rows.append(conn.execute("SELECT * FROM jobs WHERE id = ?", (job,)).fetchone())
+    names = dashboard_routes.job_names(conn, rows)
+    assert [names[r["id"]] for r in rows] == ["THE_MATRIX (title 2)", "THE_MATRIX (extra 4)", "THE_MATRIX"]
+    assert not any("None" in n for n in names.values())
+
+
+def test_finished_cd_recent_row_does_not_repeat_the_album(dash):
+    client, conn = dash
+    from disc_ripper import cd_rips, jobs
+
+    cd = jobs.enqueue(conn, "serial:A", "rip_cd", {"disc_id": "d"}, uses_drive=True, now="t")
+    cd_rips.ensure(conn, cd, "d", "t")
+    cd_rips.update(conn, cd, state="filed", summary="Abbey Road")
+    with conn:
+        conn.execute("UPDATE jobs SET state = 'done' WHERE id = ?", (cd,))
+    recent = _card(client, conn).split("Recent:")[1]
+    assert recent.count("Abbey Road") == 1

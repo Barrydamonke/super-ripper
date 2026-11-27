@@ -135,8 +135,11 @@ def job_names(conn: sqlite3.Connection, job_rows) -> dict[int, str]:
         kind = job["kind"]
         if kind == "rip_title":
             name = film_imports.rip_name(conn, params.get("rip_id"), params.get("fingerprint")) or "Disc"
-            role = "main title" if params.get("role") == "main" else f"extra {params.get('title')}"
-            names[job["id"]] = f"{name} ({role})"
+            number = params.get("title")
+            word = {"main": "main title", "title": "title"}.get(params.get("role"), "extra")
+            if word != "main title" and number is not None:
+                word = f"{word} {number}"
+            names[job["id"]] = name if word == "extra" else f"{name} ({word})"
         elif kind == "scan_video":
             names[job["id"]] = f"Scan of {params.get('label') or 'disc'}"
         elif kind == "rip_cd":
