@@ -220,7 +220,7 @@ def films_context(conn: sqlite3.Connection, *, now: datetime | None = None, erro
                 rip["encode_preset"] or (default_choice if rip["state"] == "ripping" else ""), ""),
         })
     recent = [imports[r["rip_id"]] for r in film_imports.recent(conn)]
-    return {"active": _active_rows(conn), "rips": rips, "presets": [c for c in presets.choices(conn) if c[0] != "off"],
+    return {"active": _active_rows(conn), **_panel_extras(conn), "rips": rips, "presets": [c for c in presets.choices(conn) if c[0] != "off"],
             "recent": recent, "radarr_set_up": _radarr_set_up(conn), "no_radarr": filmimport.NO_RADARR,
             "jellyfin_set_up": _jellyfin_set_up(conn),
             "root_options": filmimport.root_options(_ROOTS["roots"], filmimport.default_root(conn)),
@@ -231,8 +231,14 @@ def render_films(conn: sqlite3.Connection, **kwargs) -> str:
     return templates.get_template("_films_list.html").render(**films_context(conn, **kwargs))
 
 
+def _panel_extras(conn: sqlite3.Connection) -> dict:
+    left = encodes.time_left(conn, utc_now(), settings.get(conn, "encode_slots"))
+    return {"time_left": encodes.time_left_text(left) if left else "", "queued_count": len(encodes.queued(conn))}
+
+
 def render_encodes(conn: sqlite3.Connection) -> str:
-    return templates.get_template("_encodes_panel.html").render(active=_active_rows(conn), target="encodes")
+    return templates.get_template("_encodes_panel.html").render(
+        active=_active_rows(conn), target="encodes", **_panel_extras(conn))
 
 
 # -- plumbing ------------------------------------------------------------------
@@ -359,6 +365,21 @@ async def cancel_encode(request: Request, encode_id: int):
     if row is None:
         return HTMLResponse('<p class="error">Unknown encode.</p>', status_code=404)
     await _services(request).cancel_encode(encode_id)
+    return await _respond(request)
+
+
+@router.post("/encodes/{encode_id}/run-next")
+async def run_next_encode(request: Request, encode_id: int):
+    row = await asyncio.to_thread(_with_conn, request, encodes.get, encode_id)
+    if row is None:
+        return HTMLResponse('<p class="error">Unknown encode.</p>', status_code=404)
+    await _services(request).run_next_encode(encode_id)
+    return await _respond(request)
+
+
+@router.post("/encodes/cancel-queued")
+async def cancel_queued_encodes(request: Request):
+    await _services(request).cancel_queued_encodes()
     return await _respond(request)
 
 

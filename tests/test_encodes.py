@@ -222,3 +222,81 @@ def test_interrupted_twice_stays_interrupted(conn):
     assert encodes.get(conn, a)["state"] == "interrupted"
     new = encodes.retry(conn, a, "t10")
     assert new is not None and encodes.get(conn, new)["attempts"] == 0 and encodes.get(conn, new)["state"] == "queued"
+
+
+def _role(conn, eid, role):
+    conn.execute("UPDATE encodes SET role = ? WHERE id = ?", (role, eid))
+    conn.commit()
+
+
+def test_queue_order_main_before_extras_then_oldest(conn):
+    extra1 = _create(conn, title=1)
+    _role(conn, extra1, "extra")
+    extra2 = _create(conn, title=2)
+    _role(conn, extra2, "extra")
+    main = _create(conn, title=3)
+    assert [r["id"] for r in encodes.queued(conn)] == [main, extra1, extra2]
+    assert encodes.next_queued(conn)["id"] == main
+
+
+def test_run_next_beats_main_titles_and_older_ones(conn):
+    main = _create(conn, title=1)
+    extra = _create(conn, title=2)
+    _role(conn, extra, "extra")
+    assert encodes.run_next(conn, extra) is True
+    assert [r["id"] for r in encodes.queued(conn)] == [extra, main]
+    assert encodes.next_queued(conn)["id"] == extra
+    other = _create(conn, title=4)
+    assert encodes.run_next(conn, other) is True
+    assert encodes.next_queued(conn)["id"] == other  # the latest "run next" goes first
+
+
+def test_run_next_only_for_queued(conn):
+    a = _create(conn)
+    encodes.start(conn, a, "t")
+    assert encodes.run_next(conn, a) is False
+    assert encodes.run_next(conn, 999) is False
+
+
+def test_requeued_interrupted_keeps_its_place(conn):
+    a, b = _create(conn, title=1), _create(conn, title=2)
+    encodes.run_next(conn, b)
+    encodes.start(conn, b, "t")
+    encodes.mark_interrupted(conn, "t2")
+    encodes.requeue_interrupted(conn, "t3")
+    assert encodes.next_queued(conn)["id"] == b
+
+
+def test_cancel_all_queued_leaves_running(conn):
+    a, b, c = _create(conn, title=1), _create(conn, title=2), _create(conn, title=3)
+    encodes.start(conn, a, "t")
+    assert encodes.cancel_all_queued(conn, "t2") == 2
+    assert [encodes.get(conn, i)["state"] for i in (a, b, c)] == ["running", "cancelled", "cancelled"]
+    assert encodes.cancel_all_queued(conn, "t3") == 0
+
+
+def test_time_left_sums_running_and_queued_over_slots(conn):
+    a, b = _create(conn, title=1), _create(conn, title=2)
+    est = encodes.estimate_for(conn, encodes.get(conn, b))
+    left = encodes.time_left(conn, "2026-01-01T00:00:00+00:00", 1)
+    assert left.seconds == pytest.approx(2 * est.seconds) and left.rough
+    two = encodes.time_left(conn, "2026-01-01T00:00:00+00:00", 2)
+    assert two.seconds == pytest.approx(est.seconds)
+
+
+def test_time_left_running_uses_estimated_finish(conn):
+    a = _create(conn, title=1)
+    encodes.start(conn, a, "2026-01-01T00:00:00+00:00")
+    encodes.set_progress(conn, a, 0.5, "", "2026-01-01T01:00:00+00:00")
+    left = encodes.time_left(conn, "2026-01-01T00:30:00+00:00", 1)
+    assert left.seconds == 1800 and not left.rough
+    assert encodes.time_left(conn, "2026-01-01T02:00:00+00:00", 1).seconds == 0  # past its finish time
+
+
+def test_time_left_nothing_is_none(conn):
+    assert encodes.time_left(conn, "2026-01-01T00:00:00+00:00", 1) is None
+
+
+def test_time_left_text():
+    assert encodes.time_left_text(encodes.TimeLeft(6 * 3600 + 1200, False)) == "About 6 h 20 min left"
+    assert encodes.time_left_text(encodes.TimeLeft(1500, True)) == "About 25 min left (rough)"

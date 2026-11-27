@@ -688,6 +688,12 @@ class Services:
     async def cancel_encode(self, encode_id: int) -> bool:
         return await self.encoder.cancel(encode_id)
 
+    async def run_next_encode(self, encode_id: int) -> bool:
+        return await self.encoder.run_next(encode_id)
+
+    async def cancel_queued_encodes(self) -> int:
+        return await self.encoder.cancel_all_queued()
+
     def _set_encode_choice(self, conn, drive_id: str, preset: str) -> str | None:
         if (error := presets.parse_choice(conn, preset)) is not None:
             return error

@@ -1,4 +1,4 @@
-"""The global encode pool: `encode_slots` workers taking queued encodes oldest first.
+"""The global encode pool: `encode_slots` workers taking queued encodes in encodes.QUEUE_ORDER.
 
 Like the per-drive runner, but encodes belong to no drive. Before an encode starts
 it must fit the shutdown schedule (guard) and the work budget (space); otherwise it
@@ -359,6 +359,27 @@ class EncodePool:
     def wake(self) -> None:
         for event in self._wakeups:
             event.set()
+
+    async def run_next(self, encode_id: int) -> bool:
+        done = await self.db(encodes.run_next, encode_id)
+        if done:
+            await self.notify()
+            self.wake()
+        return done
+
+    async def cancel_all_queued(self) -> int:
+        """Cancel everything queued; running encodes are not touched."""
+        def work(conn):
+            before = [r["id"] for r in encodes.queued(conn)]
+            encodes.cancel_all_queued(conn, utc_now())
+            return [i for i in before if encodes.get(conn, i)["state"] == "cancelled"]  # not one started meanwhile
+        ids = await self.db(work)
+        if ids:
+            await self.notify()
+            self.wake()
+            for encode_id in ids:
+                await self._tell_done(encode_id)
+        return len(ids)
 
     async def cancel(self, encode_id: int) -> bool:
         result = await self.db(encodes.cancel_queued, encode_id, utc_now())

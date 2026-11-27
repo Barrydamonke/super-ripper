@@ -369,3 +369,35 @@ def test_import_wait_reasons(films):
     queue(conn, rip, title=0)
     assert filmimport.import_wait(conn, rip) == ("encoding", 1)
     assert not filmimport.ready_to_import(conn, rip)
+
+
+def test_panel_has_run_next_and_cancel_all(films):
+    client, conn, config = films
+    rip = make_rip(conn, config, names=("a.mkv", "b.mkv"))
+    a, b = queue(conn, rip, 0), queue(conn, rip, 1)
+    page = client.get("/films").text
+    assert f'hx-post="/encodes/{a}/run-next"' in page and f'hx-post="/encodes/{b}/run-next"' in page
+    assert 'hx-post="/encodes/cancel-queued"' in page and 'hx-confirm="Cancel all 2 queued encodes?"' in page
+    assert "left" in page and "(rough)" in page
+    assert "Cancel all" in client.get("/").text
+
+
+def test_run_next_route(films):
+    client, conn, config = films
+    rip = make_rip(conn, config, names=("a.mkv", "b.mkv"))
+    a, b = queue(conn, rip, 0), queue(conn, rip, 1)
+    assert client.post(f"/encodes/{b}/run-next").status_code == 200
+    assert encodes.next_queued(conn)["id"] == b
+    assert client.post("/encodes/999/run-next").status_code == 404
+
+
+def test_cancel_queued_route_keeps_running(films):
+    client, conn, config = films
+    rip = make_rip(conn, config, names=("a.mkv", "b.mkv", "c.mkv"))
+    running = queue(conn, rip, 0, state="running")
+    queue(conn, rip, 1)
+    queue(conn, rip, 2)
+    assert client.post("/encodes/cancel-queued").status_code == 200
+    states = [r[0] for r in conn.execute("SELECT state FROM encodes ORDER BY id")]
+    assert states == ["running", "cancelled", "cancelled"] and running
+    assert "Cancel all" not in client.get("/films").text  # nothing queued now
