@@ -41,6 +41,7 @@ FILM_CONFIRM_SECONDS = 300
 PRUNE_SECONDS = 24 * 3600
 SCAN_MISSING = "The rip's scan is missing, so its length can't be checked; can't encode."
 GUARD_TICK_SECONDS = 60
+SUMMARY_MIN_SECONDS = 5  # the dashboard summary is refreshed at most this often by progress ticks
 CD_BYTES_PER_SECOND = 176_400  # 44.1 kHz, 16-bit stereo
 FLAC_RATIO = 0.75  # generous: FLAC is usually 50-70% of the raw audio
 
@@ -132,6 +133,9 @@ class Services:
         self._auto_retries: set[asyncio.Task] = set()
         self._retry_rips: dict[int, int] = {}  # job id of a pending automatic retry -> its rip
         self._films_push: asyncio.Task | None = None
+        self._summary_last_html: str | None = None
+        self._summary_last_at = float("-inf")
+        self._summary_trailing: asyncio.Task | None = None
         self._films_dirty = False
 
     def jellyfin(self) -> Jellyfin | None:
@@ -1195,16 +1199,33 @@ class Services:
         """Publish the run summary (a few aggregate queries). Never raises: it rides on other updates."""
         if not self.broker.subscriber_count:
             return
+        self._summary_last_at = time.monotonic()
         try:
-            self.broker.publish("summary", await asyncio.to_thread(self._render_summary))
+            html = await asyncio.to_thread(self._render_summary)
+            if html != self._summary_last_html:  # progress ticks leave the counts alone: send nothing
+                self._summary_last_html = html
+                self.broker.publish("summary", html)
         except Exception:
             log.exception("summary: publishing the run summary failed")
+
+    async def summary_soon(self) -> None:
+        """summary_changed, at most once per SUMMARY_MIN_SECONDS; a change inside the window is
+        picked up by one trailing refresh, so the last state is never missed."""
+        wait = self._summary_last_at + SUMMARY_MIN_SECONDS - time.monotonic()
+        if wait <= 0:
+            await self.summary_changed()
+        elif self._summary_trailing is None or self._summary_trailing.done():
+            self._summary_trailing = asyncio.get_running_loop().create_task(self._summary_later(wait))
+
+    async def _summary_later(self, wait: float) -> None:
+        await asyncio.sleep(wait)
+        await self.summary_changed()
 
     async def drive_changed(self, drive_id: str) -> None:
         html = await asyncio.to_thread(self._render_drive, drive_id)
         if html is not None:
             self.broker.publish(f"drive-{drive_key(drive_id)}", html)
-        await self.summary_changed()
+        await self.summary_soon()
 
     async def guard_changed(self) -> None:
         self.broker.publish("guard", await asyncio.to_thread(self._render_guard))

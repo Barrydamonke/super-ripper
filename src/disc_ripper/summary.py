@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 
 
 @dataclass(frozen=True)
@@ -25,8 +25,13 @@ class RunSummary:
 def local_midnight_utc(now: datetime) -> str:
     """Start of `now`'s local day, as the UTC ISO text stored in the database."""
     local = now.astimezone() if now.tzinfo is None else now
-    start = local.replace(hour=0, minute=0, second=0, microsecond=0)
-    return start.astimezone(timezone.utc).isoformat(timespec="seconds")
+    start = datetime.combine(local.date(), time())
+    if local.tzinfo is not None and not isinstance(local.tzinfo, timezone):
+        start = start.replace(tzinfo=local.tzinfo)  # a named zone: its own rules
+    # else: `now` carries only today's fixed offset, so read the naive midnight in the system zone,
+    # which gets a day with a clock change right.
+    start = start.astimezone(timezone.utc)
+    return start.isoformat(timespec="seconds")
 
 
 def _held_drives(conn: sqlite3.Connection) -> int:
@@ -59,6 +64,7 @@ def run_summary(conn: sqlite3.Connection, now: datetime, wedged_ids=frozenset())
         "FROM encodes", (since,)).fetchone()
     failed_imports, needs_films = conn.execute(
         "SELECT COALESCE(SUM(state = 'failed' AND updated_at >= ?), 0), "
+        # a failed import needs the owner whatever its age (it is actionable), unlike the "today" counts
         "COALESCE(SUM(state IN ('needs_identify', 'needs_replace_ok', 'failed')), 0) FROM film_imports",
         (since,)).fetchone()
     held = _held_drives(conn)

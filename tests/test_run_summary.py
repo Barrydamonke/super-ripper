@@ -1,11 +1,13 @@
 import json
-from datetime import datetime, timedelta, timezone
+import asyncio
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from disc_ripper import db, summary
 
-LOCAL = timezone(timedelta(hours=2))
+LOCAL = ZoneInfo("Europe/Berlin")
 NOW = datetime(2026, 5, 10, 15, 0, tzinfo=LOCAL)  # local midnight = 2026-05-09T22:00:00 UTC
 BEFORE = "2026-05-09T21:59:00+00:00"  # yesterday, local
 AFTER = "2026-05-09T22:01:00+00:00"  # today, local
@@ -126,3 +128,60 @@ def test_burst_sends_summary_event(config):
     finally:
         c.close()
     assert 'data-needs-count="0"' in burst["summary_html"]
+
+
+def test_local_midnight_on_a_clock_change_day():
+    # 29 March 2026: clocks go forward at 02:00, so midnight is still CET (UTC+1), now is CEST.
+    now = datetime(2026, 3, 29, 15, 0, tzinfo=LOCAL)
+    assert summary.local_midnight_utc(now) == "2026-03-28T23:00:00+00:00"
+    # 25 October 2026: clocks go back; midnight is CEST (UTC+2).
+    assert summary.local_midnight_utc(datetime(2026, 10, 25, 15, 0, tzinfo=LOCAL)) == "2026-10-24T22:00:00+00:00"
+
+
+def test_local_midnight_of_a_system_zone_time_is_midnight_locally():
+    got = datetime.fromisoformat(summary.local_midnight_utc(datetime.now().astimezone())).astimezone()
+    assert (got.hour, got.minute) == (0, 0)
+
+
+def _svc(config, monkeypatch, seconds=0.05):
+    from disc_ripper import services
+
+    db.migrate(db.connect(config.db_path))
+    svc = services.Services(config)
+    monkeypatch.setattr(services, "SUMMARY_MIN_SECONDS", seconds)
+    return svc
+
+
+def test_summary_is_not_republished_when_unchanged(config, monkeypatch):
+    svc = _svc(config, monkeypatch)
+
+    async def main():
+        with svc.broker.subscribe() as sub:
+            await svc.summary_changed()
+            await svc.summary_changed()
+            assert sub.queue.qsize() == 1
+
+    asyncio.run(main())
+
+
+def test_summary_soon_is_throttled_and_the_last_change_is_kept(config, monkeypatch):
+    svc = _svc(config, monkeypatch)
+    c = db.connect(config.db_path)
+
+    async def main():
+        with svc.broker.subscribe() as sub:
+            await svc.summary_soon()  # first: at once
+            assert sub.queue.qsize() == 1
+            c.execute("INSERT INTO film_imports (rip_id, state, created_at, updated_at) "
+                      "VALUES (1, 'needs_identify', 't', 't')")
+            c.commit()
+            await svc.summary_soon()  # inside the window: nothing yet...
+            await svc.summary_soon()
+            assert sub.queue.qsize() == 1
+            await asyncio.sleep(0.3)  # ...then one trailing refresh with the final state
+            assert sub.queue.qsize() == 2
+            await sub.queue.get()
+            _name, html = await sub.queue.get()
+            assert 'data-needs-count="1"' in html
+
+    asyncio.run(main())
