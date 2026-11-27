@@ -708,6 +708,8 @@ def ready_to_import(conn, rip_id: int, retry_pending=None, *, ignore_failed: boo
 def waiting_text(conn, rip_id: int) -> str | None:
     """What the Films page says while a rip's import waits for encodes, or None."""
     wait = import_wait(conn, rip_id)
+    if wait is not None and wait[0] == "no_main_encode":
+        return "The main title isn't being encoded; press Encode."
     if wait is None or wait[0] != "encoding":
         return None
     rip = conn.execute("SELECT main_title FROM video_rips WHERE rip_id = ?", (rip_id,)).fetchone()

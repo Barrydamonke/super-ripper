@@ -359,6 +359,16 @@ def test_no_waiting_note_without_pending_encodes(films):
     assert "Waiting for" not in client.get("/films").text
 
 
+def test_main_title_without_an_encode_says_to_press_encode(films):
+    client, conn, config = films
+    rip = make_rip(conn, config)
+    eid = queue(conn, rip, title=0)
+    client.post(f"/encodes/{eid}/cancel")
+    _radarr_on(conn)
+    text = client.get("/films").text.replace("&#39;", "'")
+    assert "The main title isn't being encoded; press Encode." in text
+
+
 def test_import_wait_reasons(films):
     from disc_ripper import filmimport
 

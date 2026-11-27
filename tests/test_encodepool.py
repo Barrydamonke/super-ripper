@@ -436,3 +436,23 @@ async def test_slots_grow_and_shrink_live(config, conn, monkeypatch):
     release.set()
     await wait_until(lambda: state(conn, extra[1]) == "done")
     await pool.stop()
+
+
+def test_waiting_main_does_not_block_a_fitting_extra(config, conn):
+    main = add(conn, 1)
+    extra = add(conn, 2)
+    conn.execute("UPDATE encodes SET role = 'extra' WHERE id = ?", (extra,))
+    conn.commit()
+    pool = pool_for(config, space=FakeSpace(["Waiting for space"]))  # the main doesn't fit, the extra does
+    row, outcome, message = pool._try_start(conn)
+    assert (row["id"], outcome) == (extra, "start")
+    assert state(conn, extra) == "running" and state(conn, main) == "queued"
+    assert encodes.get(conn, main)["message"] == "Waiting for space"  # the head's reason stays on display
+
+
+def test_everything_waiting_reports_the_head(config, conn):
+    main, extra = add(conn, 1), add(conn, 2)
+    pool = pool_for(config, space=FakeSpace(["Waiting for space", "Waiting for space"]))
+    row, outcome, _ = pool._try_start(conn)
+    assert (row["id"], outcome) == (main, "wait_changed")
+    assert state(conn, extra) == "queued"

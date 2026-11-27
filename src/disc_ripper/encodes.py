@@ -126,11 +126,12 @@ def cancel_queued(conn: sqlite3.Connection, encode_id: int, now: str) -> str:
     return "cancelled" if cur.rowcount == 1 else "running"
 
 
-def cancel_all_queued(conn: sqlite3.Connection, now: str) -> int:
-    """Cancel every queued encode (running ones are left alone); how many were cancelled."""
+def cancel_all_queued(conn: sqlite3.Connection, now: str) -> list[int]:
+    """Cancel every queued encode (running ones are left alone); the ids cancelled, from one statement."""
     with conn:
-        cur = conn.execute("UPDATE encodes SET state = 'cancelled', finished_at = ? WHERE state = 'queued'", (now,))
-    return cur.rowcount
+        rows = conn.execute(
+            "UPDATE encodes SET state = 'cancelled', finished_at = ? WHERE state = 'queued' RETURNING id", (now,)).fetchall()
+    return [r[0] for r in rows]
 
 
 def run_next(conn: sqlite3.Connection, encode_id: int) -> bool:
@@ -306,12 +307,14 @@ class TimeLeft:
 
 
 def time_left(conn: sqlite3.Connection, now: str, slots: int) -> TimeLeft | None:
-    """Work left on running and queued encodes, spread over the slots; None when there is none.
+    """When the running and queued encodes would all be done, given the slots; None when there are none.
 
-    A running encode counts down to its estimated finish, else the rest of its estimate."""
-    total, rough, any_work = 0.0, False, False
+    Running encodes keep their slots for what they have left (to their estimated finish, else the rest
+    of their estimate); queued ones, in queue order, each go to the slot that frees first. A row with
+    no estimate adds nothing and makes the answer rough."""
+    free: list[float] = []
+    rough = False
     for row in running(conn):
-        any_work = True
         left = None
         if row["estimated_finish"]:
             try:
@@ -320,18 +323,27 @@ def time_left(conn: sqlite3.Connection, now: str, slots: int) -> TimeLeft | None
                 left = None
         if left is None:
             est = try_estimate(conn, row)
-            if est is not None:
+            if est is None:
+                rough = True
+                left = 0.0
+            else:
                 left = est.seconds * (1 - (row["progress"] or 0))
                 rough = rough or est.rough_time
-        total += left or 0.0
-    for row in queued(conn):
-        any_work = True
+        free.append(left)
+    waiting = queued(conn)
+    if not free and not waiting:
+        return None
+    free += [0.0] * max(slots - len(free), 0)
+    for row in waiting:
         est = try_estimate(conn, row)
-        if est is not None:
-            total += est.seconds
-            rough = rough or est.rough_time
-    return TimeLeft(total / max(slots, 1), rough) if any_work else None
+        if est is None:
+            rough = True
+            continue
+        rough = rough or est.rough_time
+        free[free.index(min(free))] += est.seconds
+    return TimeLeft(max(free), rough)
 
 
 def time_left_text(left: TimeLeft) -> str:
-    return f"About {encoding._hours_minutes(left.seconds)} left" + (" (rough)" if left.rough else "")
+    text = "Less than a minute left" if left.seconds < 60 else f"About {encoding._hours_minutes(left.seconds)} left"
+    return text + (" (rough)" if left.rough else "")

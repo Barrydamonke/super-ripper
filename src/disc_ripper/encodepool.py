@@ -39,6 +39,9 @@ SEE_LOG = "See the log for the encoder's messages."
 TRACKS_WRONG = "The encode's tracks don't match the preset:"
 
 
+HEAD_LOOKAHEAD = 20  # queued encodes looked at behind a head that has to wait
+
+
 def _read_settings(conn):
     return settings.get(conn, "encode_stall_minutes"), settings.get(conn, "cache_min_free_gb")
 
@@ -369,11 +372,7 @@ class EncodePool:
 
     async def cancel_all_queued(self) -> int:
         """Cancel everything queued; running encodes are not touched."""
-        def work(conn):
-            before = [r["id"] for r in encodes.queued(conn)]
-            encodes.cancel_all_queued(conn, utc_now())
-            return [i for i in before if encodes.get(conn, i)["state"] == "cancelled"]  # not one started meanwhile
-        ids = await self.db(work)
+        ids = await self.db(encodes.cancel_all_queued, utc_now())
         if ids:
             await self.notify()
             self.wake()
@@ -460,6 +459,19 @@ class EncodePool:
                        "Edit the preset, then Retry.")
             log.warning("encodes: #%s: %s", row["id"], message)
             verdict = "too_long"  # the same ending: failed at once, the queue moves on
+        if verdict == "wait":
+            # Don't let a head that doesn't fit (the session, the space) hold up what is behind it.
+            if row["message"] != message:
+                encodes.wait(conn, row["id"], message)
+            for other in encodes.queued(conn)[1:HEAD_LOOKAHEAD + 1]:
+                try:
+                    other_verdict, _ = self._decide(conn, other)
+                except ValueError:
+                    continue
+                if other_verdict == "start" and encodes.start(conn, other["id"], utc_now()):
+                    return other, "start", ""
+            verdict = "wait_changed" if row["message"] != message else "wait"
+            return row, verdict, message
         if verdict == "start":
             if not encodes.start(conn, row["id"], utc_now()):
                 return None, "retry", ""  # cancelled while we were checking
