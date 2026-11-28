@@ -8,7 +8,7 @@ These came from the code review of Nov 26, 2026, plus items parked during earlie
 |---|---|---|
 | **P1** | **Test on a clip** | Encode a short sample with a preset to judge size, speed and quality before the raw is deleted. Room is already left in the code: a source window in the command builder, and `kind = 'sample'` on encodes. |
 | **P2** | **TV discs** | Sonarr identification and import, plus a screen for matching each title on the disc to an episode. TV discs are ripped and encoded today but not imported. |
-| **P3** | **Second versions and Keep lossless** | Keep two versions of a film side by side in Jellyfin, or keep the lossless rip next to the encode. |
+| **P3** | **Keep lossless** | Keep the lossless rip next to the encode as a second version (second versions themselves were built on Nov 28). |
 | **P4** | **Audio CD burning** | Tracklist builder, volume levelling, CD-TEXT, and erasing CD-RWs first. |
 | **P5** | **Data discs to ISO** | Copy data discs to an ISO image with ddrescue. |
 | **P6** | **CD Presets** | Presets for CDs which manage copies and how they should be ripped |
