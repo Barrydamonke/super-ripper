@@ -1,6 +1,6 @@
 # Change ideas (not yet chosen)
 
-These came from the code review of Nov 26, 2026, plus items parked during earlier steps. Items A1–A14 from that review were built and merged on Nov 27, followed by F1–F16, E1 and E3–E6 the same day. Pick any of the IDs below to have them built.
+These came from the code review of Nov 26, 2026, plus items parked during earlier steps. Items A1–A14 from that review were built and merged on Nov 27, followed by F1–F16, E1 and E3–E6 the same day, and B1, B2, B4, B5, B8 and B15 (Discord) on Nov 28. Pick any of the IDs below to have them built.
 
 ## Larger features still to build
 
@@ -17,20 +17,14 @@ These came from the code review of Nov 26, 2026, plus items parked during earlie
 
 | ID | Change |
 |---|---|
-| **B1** | Show the disc or film name on running jobs and on Recent rows, instead of "rip_title job #123". |
-| **B2** | Add a summary line ("N ripped, M held, K failed") and a browser-tab badge when a drive needs you. |
 | **B3** | Fold finished films behind "Show N finished" on the Films page. It redraws every film on every change and will slow down as the library grows. |
-| **B4** | Encode queue: run main titles before extras, and add "Run next", "Cancel all queued" and the total time left. |
-| **B5** | Add "Retry all failed imports", and retry once automatically when Radarr was briefly unreachable. |
 | **B6** | Jellyfin clean-up: add "Clean up now" and "Check again" buttons, and nudge Jellyfin to refresh again if the film doesn't appear. |
 | **B7** | Identify: pre-fill the search box with the cleaned disc label, and use a year in the label as a tie-break. |
-| **B8** | Show "Waiting for the main title's encode", so a waiting film doesn't look stuck. |
 | **B9** | Add a "Re-read disc" button. A disc whose first read failed stays "Unknown type" until it's re-inserted. |
 | **B10** | Warn when a rip would run past the shutdown grace period, and show schedule-fetch errors and the date of an old schedule. |
 | **B11** | Show each preset's measured speed (e.g. "0.4× real time"). |
 | **B12** | Make the stall message agree with the "Retrying automatically" note, and clear stale retry notes after a restart. |
 | **B14** | Move extras into the library instead of copying them (less disk work), through a temporary name so a crash can't leave half a file. |
-| **B15** | Add support for discord webhooks which tell you the status of rips and if errors come through etc. |
 
 ## C. Audio CDs
 
@@ -76,3 +70,5 @@ These came from the code review of Nov 26, 2026, plus items parked during earlie
 | **G11** | A root folder saved as a name (e.g. "Movies") shows as "(not in Radarr)" in Settings, though it still works. |
 | **G12** | A disc swapped within about 6 s on a slot-loading drive isn't noticed when both discs look alike (two audio CDs, or the same label). Tray drives aren't affected. |
 | **G13** | The test-job route still accepts requests when "Show test-job controls" is off; only the form is hidden. |
+| **G14** | Discord: an encode waiting for space isn't posted when another encode starts ahead of it in the meantime. |
+| **G15** | Discord: after a restart, a held disc or a film that needs identifying can be posted a second time. |
