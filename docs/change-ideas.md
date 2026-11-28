@@ -34,7 +34,6 @@ These came from the code review of Nov 26, 2026, plus items parked during earlie
 | **C2** | After a restart, a half-ripped CD shows as "needs a look" and can be filed incomplete. |
 | **C3** | Fetch cover art for albums that are identified by hand. |
 | **C4** | Don't force manual approval for a CD that AccurateRip doesn't know when it read cleanly. |
-| **C5** | Add a "Look up again" button for when MusicBrainz was down. |
 | **C6** | Add an "All albums" list. Only the last 20 filed albums can be edited today. |
 | **C7** | Add quick "File as suggested" and "Discard" buttons on the list. |
 | **C8** | Smaller fixes: adding disc 2 to an album filed as single-disc, a half-copied file blocking retries, files tagged twice, a cover-art fallback, and discs that start with a data track. |
