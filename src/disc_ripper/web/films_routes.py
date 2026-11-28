@@ -586,6 +586,29 @@ async def replace(request: Request, rip_id: int = Form(...), typed: str = Form("
     return await _respond(request)
 
 
+def _version_html(rip_id: int, preview: dict, error: str | None = None, label: str | None = None) -> str:
+    return templates.env.get_template("_film_version.html").render(rip_id=rip_id, preview=preview, error=error,
+                                                                   label=label)
+
+
+@router.get("/films/{rip_id}/version")
+async def version_preview(request: Request, rip_id: int):
+    preview = await filmimport.version_preview(_services(request), rip_id)
+    return HTMLResponse(_version_html(rip_id, preview))
+
+
+@router.post("/films/version")
+async def add_version(request: Request, rip_id: int = Form(...), label: str = Form(""), confirm: str = Form("")):
+    services = _services(request)
+    error = await filmimport.add_version(services, rip_id, label.strip(), bool(confirm))
+    services.films_changed()
+    if error is None:
+        return await _respond(request)
+    preview = await filmimport.version_preview(services, rip_id)
+    return HTMLResponse(_version_html(rip_id, preview, error, label.strip()), status_code=409,
+                        headers={"HX-Retarget": f"#version-body-{rip_id}", "HX-Reswap": "innerHTML"})
+
+
 @router.post("/films/import/retry")
 async def import_retry(request: Request, rip_id: int = Form(...)):
     services = _services(request)

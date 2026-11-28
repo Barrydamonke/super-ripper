@@ -458,3 +458,92 @@ def test_rows_claimed_by_retry_all_show_queued(radarr):
         assert "Queued for retry" in client.get("/films").text
     finally:
         films_routes._STARTING.discard(rip)
+
+
+PREVIEW = {"folder": "Lego", "file": "Old.mkv", "eligible": False,
+           "renames": [{"old": "Lego", "new": "The Lego Movie (2014)"},
+                       {"old": "Old.mkv", "new": "The Lego Movie (2014) - Bluray.mkv"}],
+           "height": 480, "suggested": "DVD 480p", "labels": ["Bluray"], "default": "DVD 480p", "problem": None}
+
+
+def waiting_for_ok(conn, config):
+    rip = film_rip(conn, config)
+    set_row(conn, rip, state="needs_replace_ok", tmdb_id=137106, title="The Lego Movie", year=2014, replace=REPLACE)
+    return rip
+
+
+def test_second_version_details_is_lazy_and_preserved(radarr):
+    client, conn, config, fake = radarr
+    rip = waiting_for_ok(conn, config)
+    text = client.get("/films").text
+    assert f'id="version-{rip}"' in text and f"/films/{rip}/version" in text
+    assert text.split(f'id="version-{rip}"')[1].split(">")[0].count("hx-preserve") == 1
+    assert "Confirm renames" not in text  # the preview is only loaded when opened
+
+
+def test_version_preview_fragment(radarr, monkeypatch):
+    client, conn, config, fake = radarr
+    rip = waiting_for_ok(conn, config)
+
+    async def preview(services, rip_id):
+        return PREVIEW
+    monkeypatch.setattr(filmimport, "version_preview", preview)
+    text = client.get(f"/films/{rip}/version").text
+    for needle in ('value="DVD 480p"', "Jellyfin will play", "DVD 480p", "Lego", "Old.mkv",
+                   "The Lego Movie (2014) - Bluray.mkv", "Confirm renames and add", 'name="confirm"',
+                   "/films/version"):
+        assert needle in text, needle
+
+
+def test_version_preview_eligible_and_problem(radarr, monkeypatch):
+    client, conn, config, fake = radarr
+    rip = waiting_for_ok(conn, config)
+    shown = {**PREVIEW, "eligible": True, "renames": []}
+
+    async def preview(services, rip_id):
+        return shown
+    monkeypatch.setattr(filmimport, "version_preview", preview)
+    text = client.get(f"/films/{rip}/version").text
+    assert ">Add</button>" in text and "Confirm renames" not in text
+    shown = {**PREVIEW, "problem": "Fix the Standard Movie Format."}
+    text = client.get(f"/films/{rip}/version").text
+    assert "Fix the Standard Movie Format." in text
+
+
+def test_version_preview_error(radarr, monkeypatch):
+    client, conn, config, fake = radarr
+    rip = waiting_for_ok(conn, config)
+
+    async def preview(services, rip_id):
+        return {"error": "Radarr has no file for this film."}
+    monkeypatch.setattr(filmimport, "version_preview", preview)
+    assert "Radarr has no file for this film." in client.get(f"/films/{rip}/version").text
+
+
+def test_version_post_adds_and_error_shows_inline(radarr, monkeypatch):
+    client, conn, config, fake = radarr
+    rip = waiting_for_ok(conn, config)
+    calls = []
+
+    async def add(services, rip_id, label, confirm_renames=False):
+        calls.append((rip_id, label, confirm_renames))
+        return "Confirm the renames first." if not confirm_renames else None
+
+    async def preview(services, rip_id):
+        return PREVIEW
+    monkeypatch.setattr(filmimport, "add_version", add)
+    monkeypatch.setattr(filmimport, "version_preview", preview)
+    r = client.post("/films/version", data={"rip_id": rip, "label": "DVD 480p"})
+    assert r.status_code == 409 and "Confirm the renames first." in r.text
+    assert r.headers["HX-Retarget"] == f"#version-body-{rip}"
+    r = client.post("/films/version", data={"rip_id": rip, "label": "DVD 480p", "confirm": "1"})
+    assert r.status_code == 200 and "HX-Retarget" not in r.headers
+    assert calls == [(rip, "DVD 480p", False), (rip, "DVD 480p", True)]
+
+
+def test_list_shows_the_version_label(radarr):
+    client, conn, config, fake = radarr
+    rip = film_rip(conn, config)
+    set_row(conn, rip, state="imported", tmdb_id=137106, title="The Lego Movie", year=2014,
+            version_label="DVD 480p", imported_at=NOW)
+    assert "second version: DVD 480p" in client.get("/films").text
