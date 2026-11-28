@@ -220,3 +220,146 @@ def test_undo_after_clean_up_keeps_extras(config, setup, tmp_path, monkeypatch):
     assert asyncio.run(filmundo.undo(services, rip)) == "Undone."
     assert all(p.is_file() for p in extras) and old.is_file()
     assert Path(encodes.get(setup, eid)["output"]).is_file()
+
+
+# -- review fixes ----------------------------------------------------------------------
+
+
+def test_place_never_overwrites_an_existing_target(tmp_path):
+    src, target = tmp_path / "a.mkv", tmp_path / "b.mkv"
+    src.write_bytes(b"new")
+    target.write_bytes(b"old")
+    with pytest.raises(FileExistsError):
+        filmimport._place(src, target)
+    assert src.read_bytes() == b"new" and target.read_bytes() == b"old"
+    assert not list(tmp_path.glob(".*"))
+
+
+def test_place_failure_in_the_last_step_keeps_the_encode(tmp_path, monkeypatch):
+    src, target = tmp_path / "a.mkv", tmp_path / "b.mkv"
+    src.write_bytes(b"new")
+
+    def boom(*args, **kwargs):
+        raise OSError("no")
+
+    monkeypatch.setattr(filmimport.os, "link", boom)  # no hard links: the rename path
+    monkeypatch.setattr(filmimport.os, "rename", boom)
+    with pytest.raises(OSError):
+        filmimport._place(src, target)
+    assert src.read_bytes() == b"new" and not target.exists() and not list(tmp_path.glob(".*"))
+
+
+def test_place_without_hard_links_still_moves(tmp_path, monkeypatch):
+    src, target = tmp_path / "a.mkv", tmp_path / "b.mkv"
+    src.write_bytes(b"new")
+    monkeypatch.setattr(filmimport.os, "link", lambda *a, **k: (_ for _ in ()).throw(OSError("no")))
+    filmimport._place(src, target)
+    assert target.read_bytes() == b"new" and not src.exists() and not list(tmp_path.glob(".*"))
+
+
+def test_add_version_failed_place_keeps_encode_and_resets(config, setup, tmp_path, monkeypatch):
+    rip, eid, services, fake, movie, old = waiting(config, setup, tmp_path, monkeypatch)
+    output = Path(encodes.get(setup, eid)["output"])
+
+    def boom(src, target):
+        raise OSError("disk trouble")
+
+    monkeypatch.setattr(filmimport, "_place", boom)
+    assert "disk trouble" in add(services, rip)
+    row = row_of(setup, rip)
+    assert row["state"] == "needs_replace_ok" and output.is_file() and not row["version_label"] and not row["new_path"]
+
+
+def test_confirmed_renames_refresh_the_old_paths(config, setup, tmp_path, monkeypatch):
+    rip, eid, services, fake, movie, old = waiting(config, setup, tmp_path, monkeypatch, name="Old.mkv",
+                                                   folder="Lego")
+    monkeypatch.setattr(filmimport, "_place", lambda s, t: (_ for _ in ()).throw(OSError("stop here")))
+    assert add(services, rip, "DVD 480p", True)
+    row = row_of(setup, rip)
+    folder = fake.root / FOLDER
+    assert row["state"] == "needs_replace_ok"
+    assert row["old_folder"] == str(folder) and row["old_path"] == str(folder / f"{FOLDER} - Bluray.mkv")
+    assert json.loads(row["replace"])["old"]["path"] == row["old_path"]
+
+
+def test_clash_is_case_insensitive(config, setup, tmp_path, monkeypatch):
+    rip, eid, services, fake, movie, old = waiting(config, setup, tmp_path, monkeypatch)
+    (Path(movie["path"]) / f"{FOLDER} - dvd 480P.mkv").write_bytes(b"c")
+    assert "already" in add(services, rip, "DVD 480p")
+    assert row_of(setup, rip)["state"] == "needs_replace_ok"
+
+
+def test_rename_failure_wording(config, setup, tmp_path, monkeypatch):
+    rip, eid, services, fake, movie, old = waiting(config, setup, tmp_path, monkeypatch, name="Old.mkv")
+    monkeypatch.setattr(fake, "command_status", lambda cid: "failed")
+    error = add(services, rip, "DVD 480p", True)
+    assert "rename" in error and "import" not in error
+
+
+def test_failure_wakes_rips_waiting_for_the_film(config, setup, tmp_path, monkeypatch):
+    rip, eid, services, fake, movie, old = waiting(config, setup, tmp_path, monkeypatch)
+    other, _ = make_rip(setup, config)
+    film_imports.ensure(setup, other, NOW)
+    film_imports.update(setup, other, NOW, state="waiting_other", tmdb_id=LEGO["tmdbId"])
+    woken = []
+
+    async def fake_wake(services, rip_id):
+        woken.append(rip_id)
+
+    monkeypatch.setattr(filmimport, "_wake", fake_wake)
+
+    async def go():
+        assert await filmimport.add_version(services, rip, "bad/label", False)  # refused before the claim
+        monkeypatch.setattr(filmimport, "_place", lambda s, t: (_ for _ in ()).throw(OSError("x")))
+        assert await filmimport.add_version(services, rip, "DVD 480p", False)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    asyncio.run(go())
+    assert woken == [other]
+
+
+def _interrupt(setup, rip, eid, services, movie, label="DVD 480p", placed=True):
+    """The state a restart leaves when it hits during add_version."""
+    enc = encodes.get(setup, eid)
+    target = Path(movie["path"]) / f"{FOLDER} - {label}.mkv"
+    output = Path(enc["output"])
+    partial = target.with_name(f".{target.name}.partial")
+    (target if placed else partial).write_bytes(output.read_bytes())
+    output.unlink()
+    film_imports.update(setup, rip, NOW, state="failed", step="version", version_label=label, encode_id=eid,
+                        new_path=str(target), old_path=str(movie["movieFile"]["path"]),
+                        old_folder=movie["path"], error="Interrupted by a restart; press Retry.")
+    return target, partial, output
+
+
+def test_retry_finishes_a_placed_version(config, setup, tmp_path, monkeypatch):
+    rip, eid, services, fake, movie, old = waiting(config, setup, tmp_path, monkeypatch)
+    target, partial, output = _interrupt(setup, rip, eid, services, movie)
+    assert asyncio.run(filmimport.retry_import(services, rip)) is None
+    row = row_of(setup, rip)
+    assert row["state"] == "imported" and row["version_label"] == "DVD 480p" and row["step"] == "done"
+    assert row["old_path"] is None and row["new_path"] == str(target) and target.is_file()
+    assert fake.commands == {} and "manual_import_view" not in fake.calls
+
+
+def test_retry_puts_back_an_unplaced_version(config, setup, tmp_path, monkeypatch):
+    rip, eid, services, fake, movie, old = waiting(config, setup, tmp_path, monkeypatch)
+    target, partial, output = _interrupt(setup, rip, eid, services, movie, placed=False)
+    assert asyncio.run(filmimport.retry_import(services, rip)) is None
+    row = row_of(setup, rip)
+    assert row["state"] == "needs_replace_ok" and not row["version_label"] and not row["new_path"]
+    assert output.read_bytes() == b"e" * 200 and not partial.exists() and not target.exists()
+    assert fake.commands == {}
+
+
+def test_restart_recovers_an_interrupted_version(config, setup, tmp_path, monkeypatch):
+    rip, eid, services, fake, movie, old = waiting(config, setup, tmp_path, monkeypatch)
+    target, partial, output = _interrupt(setup, rip, eid, services, movie, placed=False)
+    film_imports.update(setup, rip, NOW, state="importing")
+    asyncio.run(filmimport.resume_after_restart(services))
+    assert row_of(setup, rip)["state"] == "needs_replace_ok" and output.is_file() and not partial.exists()
+    target, partial, output = _interrupt(setup, rip, eid, services, movie, placed=True)
+    film_imports.update(setup, rip, NOW, state="importing")
+    asyncio.run(filmimport.resume_after_restart(services))
+    assert row_of(setup, rip)["state"] == "imported" and target.is_file()
