@@ -613,6 +613,25 @@ def _names_in(folder: Path) -> list[str]:
     return [p.name for p in folder.iterdir()] if folder.is_dir() else []
 
 
+def _is_our_target(target: Path, output: Path) -> bool:
+    """The version file is there and is the encode: the encode is gone, or has the same size (a link or copy
+    left behind). A file of another size is not ours."""
+    try:
+        if not target.is_file():
+            return False
+        return not output.exists() or output.stat().st_size == target.stat().st_size
+    except OSError:
+        return False
+
+
+def _quiet_unlink(path: Path) -> None:
+    """Drop a leftover after the target is in place; failing to is only a stray file, not a failed placement."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        log.warning("film import: couldn't remove %s", path)
+
+
 def _partial_of(target: Path) -> Path:
     return target.with_name(f".{target.name}.partial")
 
@@ -628,7 +647,7 @@ def _place(src: Path, target: Path) -> None:
     except OSError:  # no hard links here, or another filesystem
         pass
     else:
-        src.unlink()
+        _quiet_unlink(src)
         return
     partial = _partial_of(target)
     renamed = False
@@ -640,13 +659,16 @@ def _place(src: Path, target: Path) -> None:
             shutil.copy2(src, partial)
         try:
             os.link(partial, target)
-            partial.unlink()
+            linked = True
         except FileExistsError:
             raise
         except OSError:  # no hard links: check, then rename
+            linked = False
             if target.exists():
                 raise FileExistsError(str(target)) from None
             os.rename(partial, target)
+        if linked:
+            _quiet_unlink(partial)
     except BaseException:
         if renamed and not src.exists():
             os.replace(partial, src)  # put the encode back
@@ -654,7 +676,7 @@ def _place(src: Path, target: Path) -> None:
             partial.unlink(missing_ok=True)
         raise
     if not renamed:
-        src.unlink(missing_ok=True)
+        _quiet_unlink(src)
 
 
 async def add_version(services, rip_id: int, label: str, confirm_renames: bool = False) -> str | None:
@@ -683,11 +705,13 @@ async def _add_version_now(services, rip_id: int, label: str, confirm_renames: b
                 return NOT_WAITING
             if (problem := versions.check_label(label)) is not None:
                 return problem
+            before = {"step": row["step"], "message": row["message"]}
+            flow.set(step="version")  # before the claim: a crash between the two must not leave a Replace retry
             if not film_imports.claim(flow.conn, rip_id, row["tmdb_id"], utc_now()):
+                flow.set(step=before["step"])
                 return OTHER_IMPORTING + "; try again when it is done."
             tmdb_id = row["tmdb_id"]
-            before = {"step": row["step"], "message": row["message"]}
-            flow.set(step="version", error=None, message="")
+            flow.set(error=None, message="")
             flow.log.write(f"adding a second version: {label!r}")
             flow.placed = False
             try:
@@ -757,8 +781,18 @@ async def _add_version(flow: Flow, row, label: str, confirm_renames: bool) -> No
         raise _Refuse(f"A version called {label} is already in the film's folder.")
     # Recorded before the file moves, so a restart can tell what was meant (see recover_version).
     flow.set(encode_id=enc["id"], version_label=label, new_path=str(target))
+    placing = asyncio.ensure_future(asyncio.to_thread(_place, source, target))
     try:
-        await asyncio.to_thread(_place, source, target)
+        await asyncio.shield(placing)
+    except asyncio.CancelledError:
+        # Shutting down while the thread works: let it finish, and leave the row at step "version" so
+        # recover_versions finishes or undoes it at the next start.
+        try:
+            await placing
+            flow.placed = True
+        except BaseException:
+            flow.set(encode_id=None, version_label=None, new_path=None)
+        raise
     except FileExistsError:
         flow.set(encode_id=None, version_label=None, new_path=None)
         raise _Refuse(f"A version called {label} is already in the film's folder.") from None
@@ -806,7 +840,8 @@ async def _recover_version(services, rip_id: int) -> str | None:
         enc = encodes.get(flow.conn, row["encode_id"]) if row["encode_id"] else None
         target = Path(row["new_path"]) if row["new_path"] else None
         flow.log.write("second version interrupted; checking what was done")
-        if enc is not None and target is not None and await asyncio.to_thread(target.is_file):
+        if enc is not None and target is not None and await asyncio.to_thread(
+                _is_our_target, target, Path(enc["output"])):
             await asyncio.to_thread(Path(enc["output"]).unlink, missing_ok=True)  # a link or copy was left behind
             await asyncio.to_thread(_partial_of(target).unlink, missing_ok=True)
             flow.log.write(f"second version was in place: {target}")

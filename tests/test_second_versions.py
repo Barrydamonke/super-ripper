@@ -383,3 +383,76 @@ def test_cancelling_the_caller_does_not_cancel_the_add(config, setup, tmp_path, 
     row = row_of(setup, rip)
     assert row["state"] == "imported" and row["version_label"] == "DVD 480p"
     assert Path(row["new_path"]).is_file()
+
+
+# -- hardening -------------------------------------------------------------------------
+
+
+def test_recover_ignores_a_target_that_is_not_ours(config, setup, tmp_path, monkeypatch):
+    rip, eid, services, fake, movie, old = waiting(config, setup, tmp_path, monkeypatch)
+    enc = encodes.get(setup, eid)
+    target = Path(movie["path"]) / f"{FOLDER} - DVD 480p.mkv"
+    target.write_bytes(b"another file")  # a different size from the encode, which is still in place
+    film_imports.update(setup, rip, NOW, state="failed", step="version", version_label="DVD 480p", encode_id=eid,
+                        new_path=str(target))
+    assert asyncio.run(filmimport.retry_import(services, rip)) is None
+    assert row_of(setup, rip)["state"] == "needs_replace_ok"
+    assert Path(enc["output"]).read_bytes() == b"e" * 200 and target.read_bytes() == b"another file"
+
+
+def test_cancelling_the_add_mid_place_leaves_the_row_for_recovery(config, setup, tmp_path, monkeypatch):
+    import threading
+    rip, eid, services, fake, movie, old = waiting(config, setup, tmp_path, monkeypatch)
+    entered, release, real = threading.Event(), threading.Event(), filmimport._place
+
+    def slow(src, target):
+        entered.set()
+        release.wait(10)
+        real(src, target)
+
+    monkeypatch.setattr(filmimport, "_place", slow)
+
+    async def go():
+        request = asyncio.create_task(filmimport.add_version(services, rip, "DVD 480p", False))
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        for task in list(services._import_tasks):
+            task.cancel()  # shutdown
+        await asyncio.sleep(0.05)
+        release.set()
+        await asyncio.gather(*list(services._import_tasks), request, return_exceptions=True)
+
+    asyncio.run(go())
+    row = row_of(setup, rip)
+    target = Path(movie["path"]) / f"{FOLDER} - DVD 480p.mkv"
+    assert target.is_file() and row["state"] == "importing" and row["step"] == "version"
+    asyncio.run(filmimport.recover_versions(services))
+    assert row_of(setup, rip)["state"] == "imported"
+
+
+def test_place_succeeds_even_if_the_source_cannot_be_removed(tmp_path, monkeypatch):
+    src, target = tmp_path / "a.mkv", tmp_path / "b.mkv"
+    src.write_bytes(b"new")
+    real = Path.unlink
+
+    def unlink(self, *a, **k):
+        if self == src:
+            raise OSError("locked")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    filmimport._place(src, target)
+    assert target.read_bytes() == b"new"
+
+
+def test_step_is_version_before_the_claim(config, setup, tmp_path, monkeypatch):
+    rip, eid, services, fake, movie, old = waiting(config, setup, tmp_path, monkeypatch)
+    seen, real = [], film_imports.claim
+
+    def claim(conn, rip_id, tmdb_id, now):
+        seen.append(film_imports.get(conn, rip_id)["step"])
+        return real(conn, rip_id, tmdb_id, now)
+
+    monkeypatch.setattr(film_imports, "claim", claim)
+    assert add(services, rip) is None
+    assert seen == ["version"]
