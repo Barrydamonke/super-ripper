@@ -96,10 +96,12 @@ DVD_DECOY_WAIT_SECONDS = 300  # a DVD held only for two same-length titles rips 
 
 def _encode_preset_for(conn, rip_id: int) -> str:
     """The rip's own encode choice (a preset id or "off"), else the after-rip default."""
-    row = conn.execute("SELECT encode_preset FROM video_rips WHERE rip_id = ?", (rip_id,)).fetchone()
+    row = conn.execute(
+        "SELECT r.encode_preset, d.disc_type FROM video_rips r "
+        "LEFT JOIN video_discs d ON d.fingerprint = r.fingerprint WHERE r.rip_id = ?", (rip_id,)).fetchone()
     if row is not None and row["encode_preset"] and presets.parse_choice(conn, row["encode_preset"]) is None:
         return row["encode_preset"]
-    return presets.default_choice(conn)
+    return presets.default_choice(conn, row["disc_type"] if row is not None else None)
 
 
 class Services:

@@ -4,9 +4,14 @@
 <h1>Presets</h1>
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
 <form method="post" action="/presets/default" class="inline">
-  <label>After ripping
-    <select name="choice">
-      {% for value, label in choices %}<option value="{{ value }}"{% if value == default %} selected{% endif %}>{{ label }}</option>{% endfor %}
+  <label>After ripping a DVD
+    <select name="dvd">
+      {% for value, label in choices %}<option value="{{ value }}"{% if value == default_dvd %} selected{% endif %}>{{ label }}</option>{% endfor %}
+    </select>
+  </label>
+  <label>After ripping a Blu-ray
+    <select name="bluray">
+      {% for value, label in choices %}<option value="{{ value }}"{% if value == default_bluray %} selected{% endif %}>{{ label }}</option>{% endfor %}
     </select>
   </label>
   <button type="submit">Save</button>

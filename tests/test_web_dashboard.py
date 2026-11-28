@@ -639,6 +639,15 @@ def test_recent_and_running_jobs_link_their_logs(dash):
     assert "job-failed" not in page  # nothing failed, so no failure box
 
 
+def test_drive_card_defaults_to_the_discs_type(dash):
+    from disc_ripper import presets
+    client, conn = dash
+    _video_disc(conn, DECOY, disc_type="dvd")
+    presets.set_default_choice(conn, "2", "dvd")
+    presets.set_default_choice(conn, "3", "bluray")
+    assert '<option value="2" selected' in _page(client)
+
+
 def test_encode_choice_on_the_video_card(dash):
     client, conn = dash
     _video_disc(conn, DECOY, held=["two titles of about the same length (decoy playlists?)"])

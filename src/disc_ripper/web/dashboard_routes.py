@@ -64,7 +64,7 @@ def _video_context(conn: sqlite3.Connection, drive_row: sqlite3.Row, grouped, co
     disc_fp = None
     if drive_row["media_state"] == "disc" and drive_row["disc_type"] in ("dvd", "bluray"):
         # How this disc will be encoded: its rip's choice, else the drive's pending choice, else the setting.
-        ctx["encode_choice"] = drive_row["encode_choice"] or presets.default_choice(conn)
+        ctx["encode_choice"] = drive_row["encode_choice"] or presets.default_choice(conn, drive_row["disc_type"])
         ctx["encode_choices"] = presets.choices(conn)
         row = video_rips.disc_in_drive(conn, drive_row["id"])
         if row is not None:

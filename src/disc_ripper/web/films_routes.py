@@ -172,7 +172,6 @@ def films_context(conn: sqlite3.Connection, *, now: datetime | None = None, erro
                   notice: str | None = None, oob: bool = False) -> dict:
     now = now or datetime.now(timezone.utc)
     keep_hours = settings.get(conn, "raw_keep_hours")
-    default_choice = presets.default_choice(conn)
     choice_names = {**dict(presets.choices(conn)), "off": "not encoded automatically"}
     rips = []
     import_rows = conn.execute("SELECT * FROM film_imports").fetchall()
@@ -217,7 +216,7 @@ def films_context(conn: sqlite3.Connection, *, now: datetime | None = None, erro
             "can_encode_all": rip["rip_id"] not in in_library and rip["rip_id"] not in skipped and any(not f["deleted"] for f in views),
             # A rip with no choice of its own follows the setting only while it's still ripping.
             "encode_with": choice_names.get(
-                rip["encode_preset"] or (default_choice if rip["state"] == "ripping" else ""), ""),
+                rip["encode_preset"] or (presets.default_choice(conn, disc["disc_type"] if disc else None) if rip["state"] == "ripping" else ""), ""),
         })
     recent = [imports[r["rip_id"]] for r in film_imports.recent(conn)]
     return {"active": _active_rows(conn), **_panel_extras(conn), "rips": rips, "presets": [c for c in presets.choices(conn) if c[0] != "off"],
