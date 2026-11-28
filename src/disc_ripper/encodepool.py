@@ -495,6 +495,7 @@ class EncodePool:
             if slot >= self._target:  # a shrink landed while this slot waited for the lock
                 return
             row, outcome, message = await self.db(self._try_start)
+            space_wait = self._wait_is_space  # read under the lock: another slot may run _try_start next
         if outcome == "idle":
             await self._wait(slot, None)
         elif outcome == "retry":
@@ -506,7 +507,7 @@ class EncodePool:
         elif outcome in ("wait", "wait_changed"):
             if outcome == "wait_changed":
                 await self.notify()
-                if self._wait_is_space:  # only the first time it waits for space, not every recheck
+                if space_wait:  # only the first time it waits for space, not every recheck
                     hook = getattr(self.services, "encode_space_wait", None)
                     if hook is not None:
                         try:

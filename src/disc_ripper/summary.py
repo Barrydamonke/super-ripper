@@ -65,8 +65,10 @@ def run_summary(conn: sqlite3.Connection, now: datetime, wedged_ids=frozenset())
     failed_imports, needs_films = conn.execute(
         "SELECT COALESCE(SUM(state = 'failed' AND updated_at >= ?), 0), "
         # a failed import needs the owner whatever its age (it is actionable), unlike the "today" counts
-        "COALESCE(SUM(state IN ('needs_identify', 'needs_replace_ok', 'failed')), 0) FROM film_imports",
-        (since,)).fetchone()
+        # (but not one whose automatic retry is still to come: nothing to do yet)
+        "COALESCE(SUM(state IN ('needs_identify', 'needs_replace_ok') OR (state = 'failed' AND NOT "
+        "(auto_retried = 1 AND retry_due_at IS NOT NULL AND retry_due_at > ?))), 0) FROM film_imports",
+        (since, now.astimezone(timezone.utc).isoformat(timespec="seconds"))).fetchone()
     held = _held_drives(conn)
     wedged = 0
     if wedged_ids:

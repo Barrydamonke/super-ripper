@@ -185,3 +185,13 @@ def test_summary_soon_is_throttled_and_the_last_change_is_kept(config, monkeypat
             assert 'data-needs-count="1"' in html
 
     asyncio.run(main())
+
+
+def test_a_failed_import_waiting_for_its_automatic_retry_is_not_news_yet(conn):
+    film_import(conn, 1, "failed", AFTER)
+    conn.execute("UPDATE film_imports SET auto_retried = 1, retry_due_at = '2026-05-10T13:05:00+00:00'")
+    conn.commit()
+    assert get(conn).needs_you == 0  # NOW is 13:00 UTC: the retry is still to come
+    conn.execute("UPDATE film_imports SET retry_due_at = '2026-05-10T12:55:00+00:00'")
+    conn.commit()
+    assert get(conn).needs_you == 1  # overdue (e.g. its folder is gone): the owner has to look
