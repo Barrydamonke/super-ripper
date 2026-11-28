@@ -71,6 +71,12 @@ def reconcile(conn: sqlite3.Connection, work_dir) -> int:
 
     changed = 0
     with conn:
+        # a 'filing' row that was being looked up again keeps its reasons: it wasn't filing anything
+        cur = conn.execute(
+            "UPDATE cd_rips SET state = 'needs_look' WHERE state = 'filing' "
+            "AND (lookup_attempts > 0 OR lookup_due_at IS NOT NULL)"
+        )
+        changed += cur.rowcount
         cur = conn.execute(
             "UPDATE cd_rips SET state = 'needs_look', reasons = ? WHERE state = 'filing'",
             (json.dumps(["filing was interrupted — check the album's library folder, then try again"]),),

@@ -354,7 +354,7 @@ async def _identify(ctx, *, disc_id: str, files: list[Path], dest: Path, checks:
         data = await asyncio.to_thread(services.cover_fetch, chosen.release_id)
         if data:
             cover = dest / "cover.jpg"
-            cover.write_bytes(data)
+            await asyncio.to_thread(cover.write_bytes, data)
     if plan:
         for path, tags in plan.tracks:
             await asyncio.to_thread(tagging.write_tags, path, tags)
@@ -405,7 +405,7 @@ async def _identify(ctx, *, disc_id: str, files: list[Path], dest: Path, checks:
         except filing.FileExists:
             reasons = [REASON_EXISTS]
         else:
-            shutil.rmtree(dest, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, dest, ignore_errors=True)
             await ctx.db(cd_rips.update, ctx.job_id, state="filed", reasons=[], filed_path=str(folder),
                          album_key=plan.album_key, **fields)
             services.refresher.trigger()
@@ -473,14 +473,30 @@ async def reidentify(services, job_id: int, *, automatic: bool) -> bool:
         try:
             rip = await ctx.db(cd_rips.get, job_id)
             files = rip_files(rip)
+            attempt = 0
             if not files:
-                await ctx.db(release_claim, job_id)
+                await ctx.db(cd_rips.update, job_id, state="needs_look", lookup_due_at=None,
+                             reasons=["The ripped files are gone; rip the CD again."])
+                announce(services, job_id)
                 return False
             attempt = (rip["lookup_attempts"] + 1) if automatic else 0
-            await ctx.db(cd_rips.update, job_id, lookup_attempts=attempt, lookup_due_at=None)
+            await ctx.db(cd_rips.update, job_id, lookup_attempts=attempt)  # lookup_due_at stays until the outcome
             checks = [TrackCheck(**c) for c in json.loads(rip["accuraterip"] or "[]")]
             await _identify(ctx, disc_id=rip["disc_id"], files=files, dest=Path(rip["downloads_path"]),
                             checks=checks, attempt=attempt)
+        except Exception as exc:
+            log.exception("cdrip: looking up rip #%s again failed", job_id)
+            if attempt < LOOKUP_ATTEMPTS:
+                due = datetime.now(timezone.utc) + LOOKUP_DELAY
+                fields = dict(
+                    lookup_due_at=due.isoformat(timespec="seconds"),
+                    reasons=[f"The lookup hit a problem; trying again at {due.astimezone().strftime('%H:%M')} "
+                             f"(attempt {attempt + 1} of {LOOKUP_ATTEMPTS})"])
+            else:
+                fields = dict(lookup_due_at=None, reasons=[f"Couldn't look it up: {exc}"])
+            await ctx.db(cd_rips.update, job_id, state="needs_look", **fields)
+            announce(services, job_id)
+            return True
         except BaseException:
             await ctx.db(release_claim, job_id)
             raise
