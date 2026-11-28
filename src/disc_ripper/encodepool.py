@@ -286,6 +286,7 @@ class EncodePool:
         self.notifier = notifier
         self.space = space
         self.services = services
+        self._wait_is_space = False
         self.recheck_seconds = recheck_seconds
         self.now = now
         self.set_progress = encodes.set_progress  # what JobContext.report writes through
@@ -445,7 +446,7 @@ class EncodePool:
             settings.get(conn, "work_budget_gb"),
             settings.get(conn, "cache_min_free_gb"),
         )
-        return ("wait", reason) if reason else ("start", "")
+        return ("wait_space", reason) if reason else ("start", "")
 
     def _try_start(self, conn: sqlite3.Connection) -> tuple[sqlite3.Row | None, str, str]:
         row = encodes.next_queued(conn)
@@ -459,7 +460,8 @@ class EncodePool:
                        "Edit the preset, then Retry.")
             log.warning("encodes: #%s: %s", row["id"], message)
             verdict = "too_long"  # the same ending: failed at once, the queue moves on
-        if verdict == "wait":
+        self._wait_is_space = verdict == "wait_space"
+        if verdict in ("wait", "wait_space"):
             # Don't let a head that doesn't fit (the session, the space) hold up what is behind it.
             if row["message"] != message:
                 encodes.wait(conn, row["id"], message)
@@ -504,6 +506,13 @@ class EncodePool:
         elif outcome in ("wait", "wait_changed"):
             if outcome == "wait_changed":
                 await self.notify()
+                if self._wait_is_space:  # only the first time it waits for space, not every recheck
+                    hook = getattr(self.services, "encode_space_wait", None)
+                    if hook is not None:
+                        try:
+                            await hook(row["id"], message)
+                        except Exception:
+                            log.exception("encodes: telling about the space wait of #%s failed", row["id"])
             await self._wait(slot, self.recheck_seconds)  # the schedule and free space change with time
         else:
             await self._run(row)

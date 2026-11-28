@@ -183,3 +183,15 @@ def test_notifier_queue_is_bounded():
     for i in range(10):
         n.post(URL, str(i), None)  # not started: nothing drains
     assert n.queued == 3
+
+
+def test_a_full_queue_drops_step_messages_before_problems():
+    n = notify.Notifier(lambda *a: notify.Sent(204), min_gap=0, max_queued=3)
+    n.post(URL, "step1", None, info=True)
+    n.post(URL, "problem1", None)
+    n.post(URL, "step2", None, info=True)
+    n.post(URL, "step3", None, info=True)  # full: a new step message is dropped
+    n.post(URL, "problem2", None)  # full: the oldest step message makes room
+    n.post(URL, "problem3", None)  # full: the next one goes
+    n.post(URL, "problem4", None)  # no step left: the oldest message goes
+    assert [i[1] for i in n._queue._queue] == ["problem2", "problem3", "problem4"]

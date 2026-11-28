@@ -96,12 +96,28 @@ class Notifier:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    def post(self, url: str, content: str, mention: str | None) -> None:
-        """Queue a message; never blocks. A full queue drops the newest."""
+    def post(self, url: str, content: str, mention: str | None, info: bool = False) -> None:
+        """Queue a message; never blocks. A full queue drops "every step" (info) messages first, so a problem or a
+        needs-you message is never lost behind them."""
+        item = (url, content, mention, info)
         try:
-            self._queue.put_nowait((url, content, mention))
+            self._queue.put_nowait(item)
+            return
         except asyncio.QueueFull:
-            log.warning("discord: too many messages waiting; dropped one")
+            pass
+        if not info:
+            pending = self._queue._queue  # a deque; only touched on the loop, with no await in between
+            for i, old in enumerate(pending):
+                if old[3]:
+                    del pending[i]
+                    self._queue.task_done()
+                    self._queue.put_nowait(item)
+                    log.warning("discord: too many messages waiting; dropped a step message")
+                    return
+            pending.popleft()
+            self._queue.task_done()
+            self._queue.put_nowait(item)
+        log.warning("discord: too many messages waiting; dropped one")
 
     async def drain(self) -> None:
         """Wait until everything queued has been handled (tests)."""
@@ -125,7 +141,7 @@ class Notifier:
 
     async def _run(self) -> None:
         while True:
-            url, content, mention = await self._queue.get()
+            url, content, mention, _info = await self._queue.get()
             try:
                 await self._deliver(url, content, mention)
                 if self.min_gap:

@@ -364,3 +364,74 @@ def test_encode_pool_hook_says_an_encode_started(config, setup, monkeypatch):
 
     go()
     assert started == [eid]
+
+
+def test_a_repeat_import_failure_after_retry_posts_again(config, setup):
+    configure(config)
+    services, sent = make(config)
+    rip, _ = make_rip(setup, config)
+    film_imports.ensure(setup, rip, NOW)
+    film_imports.update(setup, rip, "2026-11-22T10:00:00+00:00", state="failed", error="Radarr said no",
+                        auto_retried=2, retry_due_at=None)
+
+    async def go(s):
+        s.film_event(setup, rip)
+        s.film_event(setup, rip)
+        film_imports.update(setup, rip, "2026-11-22T11:00:00+00:00", state="failed", error="Radarr said no",
+                            auto_retried=2, retry_due_at=None)
+        s.film_event(setup, rip)
+
+    drive(services, go)
+    assert len(sent) == 2
+
+
+def test_a_disc_whose_titles_all_fail_is_one_problem(config, setup):
+    configure(config)
+    services, sent = make(config)
+    ids = [failed_job(setup, kind="rip_title", error="read error",
+                      params={"rip_id": 7, "title": n, "sr_name": "sr0"}) for n in (1, 2, 3)]
+
+    async def go(s):
+        for j in ids:
+            await s.job_ended(j)
+
+    drive(services, go)
+    assert len(sent) == 1
+
+
+def test_an_encode_waiting_for_space_is_a_problem_once(config, setup):
+    configure(config)
+    services, sent = make(config)
+    _rip, eid = make_rip(setup, config)
+
+    drive(services, lambda s: s.encode_space_wait(eid, "Only 3 GB free"))
+    assert len(sent) == 1 and "Not enough space" in sent[0][0] and "Only 3 GB free" in sent[0][0]
+
+
+def test_encode_pool_tells_about_a_space_wait_once(config):
+    from .test_encodepool import FakeSpace, add, pool_for, sync, wait_until
+
+    conn = db.connect(config.db_path)
+    db.migrate(conn)
+    told = []
+
+    class Svc:
+        def encodes_changed(self, progress_only=False):
+            pass
+
+        async def encode_space_wait(self, encode_id, reason):
+            told.append((encode_id, reason))
+
+    eid = add(conn)
+
+    @sync
+    async def go():
+        pool = pool_for(config, space=FakeSpace(["Waiting for space"] * 3), services=Svc())
+        pool.start()
+        await wait_until(lambda: len(told) >= 1)
+        await asyncio.sleep(0.2)  # several rechecks of the same wait
+        await pool.stop()
+
+    go()
+    conn.close()
+    assert told == [(eid, "Waiting for space")]

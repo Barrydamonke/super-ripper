@@ -210,7 +210,7 @@ class Services:
                 self._notified[key] = None
                 while len(self._notified) > NOTIFIED_KEEP:
                     self._notified.popitem(last=False)
-            self.discord.post(url, f"{emoji} {text}", mention)
+            self.discord.post(url, f"{emoji} {text}", mention, info=kind == "step")
         except Exception:
             log.exception("discord: queueing a message failed")
 
@@ -247,7 +247,12 @@ class Services:
                 return [("problem", f"{drive} is stuck (its program would not stop). Take the disc out. Was: {name}.",
                          ("wedged", job_id))]
             error = " ".join((row["error"] or "").split())[:200]
-            return [("problem", f"{drive}: {name} failed. {error}".strip(), ("job_failed", job_id))]
+            key = ("job_failed", job_id)
+            if row["kind"] == "rip_title":  # a disc whose titles all fail is one problem, not one per title
+                rip_id = json.loads(row["params"]).get("rip_id")
+                if rip_id is not None:
+                    key = ("job_failed", "rip", rip_id)  # once per rip (also after a manual Retry)
+            return [("problem", f"{drive}: {name} failed. {error}".strip(), key)]
         if row["state"] != "done":
             return []
         if row["kind"] == "rip_cd":
@@ -292,6 +297,17 @@ class Services:
         """The runner: a job can't start for lack of space."""
         await self._tell(self._space_events, job_id, reason)
 
+    def _encode_space_events(self, conn, encode_id: int, reason: str) -> list[tuple[str, str, tuple | None]]:
+        row = encodes.get(conn, encode_id)
+        if row is None:
+            return []
+        name = film_imports.rip_name(conn, row["rip_id"]) or "a disc"
+        return [("problem", f"Not enough space to start encoding {name}. {reason}", ("encode_space", encode_id))]
+
+    async def encode_space_wait(self, encode_id: int, reason: str) -> None:
+        """The encode pool: an encode began waiting for space."""
+        await self._tell(self._encode_space_events, encode_id, reason)
+
     def _held_events(self, conn, drive_id: str, label: str, reasons: list[str], scan_job_id: int):
         return [("needs_you", f"{self._drive_name(conn, drive_id)}: {label or 'the disc'} is held: "
                               f"{'; '.join(reasons)}.", ("held", scan_job_id))]
@@ -320,7 +336,7 @@ class Services:
                     return  # an automatic retry is planned: only a second failure is news
                 error = " ".join((row["error"] or "").split())[:200]
                 self.notify_event("problem", f"Import of {name} failed. {error}".strip(),
-                                  ("import_failed", rip_id, row["error"]))
+                                  ("import_failed", rip_id, row["updated_at"]))
             elif state == "imported":
                 self.notify_event("finished", f"Imported: {name}", ("imported", rip_id, row["imported_at"]))
             elif state == "in_jellyfin":
