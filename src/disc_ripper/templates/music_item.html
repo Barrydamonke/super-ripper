@@ -24,6 +24,9 @@
 </table>
 
 {% if rip.state == "needs_look" %}
+<form method="post" action="/music/{{ rip.job_id }}/lookup-again">
+  <button type="submit">Look up again</button> <span class="hint">asks MusicBrainz again now</span>
+</form>
 {% if candidates %}
 <h2>Use a MusicBrainz release</h2>
 <form method="post" action="/music/{{ rip.job_id }}/use-release">

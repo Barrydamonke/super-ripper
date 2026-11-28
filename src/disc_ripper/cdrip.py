@@ -135,6 +135,7 @@ async def run_rip_cd(ctx: runner.JobContext) -> None:
         log.exception("cdrip: after rip #%s failed", ctx.job_id)
         await ctx.db(cd_rips.update, ctx.job_id, state="needs_look",
                      reasons=[f"Couldn't finish after the rip: {exc}"])
+        announce(ctx.services, ctx.job_id)
     await ctx.report(1.0, "Ripped")
 
 
@@ -325,17 +326,21 @@ async def after_rip(ctx, *, disc_id: str, toc: Toc, checks: list[TrackCheck], ri
     await _identify(ctx, disc_id=disc_id, files=files, dest=dest, checks=checks)
 
 
-async def _identify(ctx, *, disc_id: str, files: list[Path], dest: Path, checks: list[TrackCheck]) -> None:
+async def _identify(ctx, *, disc_id: str, files: list[Path], dest: Path, checks: list[TrackCheck],
+                    attempt: int = 0) -> None:
+    """attempt: how many automatic re-lookups have been made so far (0 for the first lookup)."""
     services = ctx.services
     approval, cover_on = await ctx.db(lambda conn: (settings.get(conn, "cd_approval"), settings.get(conn, "cd_cover_art")))
 
     mb_error = False
+    transient = False
     try:
         releases = await asyncio.to_thread(services.musicbrainz.lookup_discid, disc_id)
         cands = musicbrainz.candidates_for_disc(releases, disc_id)
     except Exception as exc:  # unreachable, or an answer we can't read: treat both as "no answer"
         log.warning("cdrip: #%s: MusicBrainz: %s", ctx.job_id, exc)
         cands, mb_error = [], True
+        transient = isinstance(exc, musicbrainz.MusicBrainzUnavailable)
     groups = musicbrainz.group_equivalent(cands)
     filed = await ctx.db(filed_groups)
     chosen = musicbrainz.choose(groups, filed_groups=filed)
@@ -349,7 +354,7 @@ async def _identify(ctx, *, disc_id: str, files: list[Path], dest: Path, checks:
         data = await asyncio.to_thread(services.cover_fetch, chosen.release_id)
         if data:
             cover = dest / "cover.jpg"
-            cover.write_bytes(data)
+            await asyncio.to_thread(cover.write_bytes, data)
     if plan:
         for path, tags in plan.tracks:
             await asyncio.to_thread(tagging.write_tags, path, tags)
@@ -389,6 +394,7 @@ async def _identify(ctx, *, disc_id: str, files: list[Path], dest: Path, checks:
     fields = dict(
         candidates=candidate_snapshot(cands), release_id=chosen.release_id if chosen else None,
         medium=chosen.medium if chosen else None, downloads_path=str(dest), summary=summary,
+        lookup_due_at=None,
     )
 
     if not reasons:
@@ -399,14 +405,124 @@ async def _identify(ctx, *, disc_id: str, files: list[Path], dest: Path, checks:
         except filing.FileExists:
             reasons = [REASON_EXISTS]
         else:
-            shutil.rmtree(dest, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, dest, ignore_errors=True)
             await ctx.db(cd_rips.update, ctx.job_id, state="filed", reasons=[], filed_path=str(folder),
                          album_key=plan.album_key, **fields)
             services.refresher.trigger()
+            announce(ctx.services, ctx.job_id)
             log.info("cdrip: #%s filed %s", ctx.job_id, summary)
             return
+    if mb_error and transient and REASON_MB_DOWN in reasons and attempt < LOOKUP_ATTEMPTS:
+        due = datetime.now(timezone.utc) + LOOKUP_DELAY
+        local = due.astimezone().strftime("%H:%M")
+        reasons = [f"MusicBrainz was busy; trying again at {local} (attempt {attempt + 1} of {LOOKUP_ATTEMPTS})"
+                   if r == REASON_MB_DOWN else r for r in reasons]
+        fields["lookup_due_at"] = due.isoformat(timespec="seconds")
     await ctx.db(cd_rips.update, ctx.job_id, state="needs_look", reasons=reasons, **fields)
     log.info("cdrip: #%s needs a look: %s", ctx.job_id, "; ".join(reasons))
+    announce(ctx.services, ctx.job_id)
+
+
+LOOKUP_ATTEMPTS = 6
+LOOKUP_DELAY = timedelta(minutes=10)
+_reidentifying: set[int] = set()  # rips being looked up again right now (never two at once for one rip)
+
+
+def announce(services, job_id: int) -> None:
+    """Tell the services a CD rip reached needs-a-look or filed (for Discord). Never raises."""
+    try:
+        hook = getattr(services, "cd_event", None)
+        if hook is not None:
+            hook(job_id)
+    except Exception:
+        log.exception("cdrip: announcing rip #%s failed", job_id)
+
+
+class _LookupCtx:
+    """Just enough of a job context to run the identify step outside a job."""
+
+    def __init__(self, services, job_id: int):
+        self.services, self.config, self.job_id = services, services.config, job_id
+
+    async def db(self, fn, *args, **kwargs):
+        from . import db
+
+        def call():
+            conn = db.connect(self.config.db_path)
+            try:
+                return fn(conn, *args, **kwargs)
+            finally:
+                conn.close()
+
+        return await asyncio.to_thread(call)
+
+
+async def reidentify(services, job_id: int, *, automatic: bool) -> bool:
+    """Run the identify step again for a rip waiting for a look (its audio is already in downloads).
+
+    Returns False if it wasn't run (not waiting, already being looked up, or its audio is gone).
+    A manual run starts the automatic attempts over."""
+    if job_id in _reidentifying:
+        return False
+    _reidentifying.add(job_id)
+    ctx = _LookupCtx(services, job_id)
+    try:
+        claimed = await ctx.db(claim, job_id)
+        if not claimed:
+            return False
+        try:
+            rip = await ctx.db(cd_rips.get, job_id)
+            files = rip_files(rip)
+            attempt = 0
+            if not files:
+                await ctx.db(cd_rips.update, job_id, state="needs_look", lookup_due_at=None,
+                             reasons=["The ripped files are gone; rip the CD again."])
+                announce(services, job_id)
+                return False
+            attempt = (rip["lookup_attempts"] + 1) if automatic else 0
+            await ctx.db(cd_rips.update, job_id, lookup_attempts=attempt)  # lookup_due_at stays until the outcome
+            checks = [TrackCheck(**c) for c in json.loads(rip["accuraterip"] or "[]")]
+            await _identify(ctx, disc_id=rip["disc_id"], files=files, dest=Path(rip["downloads_path"]),
+                            checks=checks, attempt=attempt)
+        except Exception as exc:
+            log.exception("cdrip: looking up rip #%s again failed", job_id)
+            if attempt < LOOKUP_ATTEMPTS:
+                due = datetime.now(timezone.utc) + LOOKUP_DELAY
+                fields = dict(
+                    lookup_due_at=due.isoformat(timespec="seconds"),
+                    reasons=[f"The lookup hit a problem; trying again at {due.astimezone().strftime('%H:%M')} "
+                             f"(attempt {attempt + 1} of {LOOKUP_ATTEMPTS})"])
+            else:
+                fields = dict(lookup_due_at=None, reasons=[f"Couldn't look it up: {exc}"])
+            await ctx.db(cd_rips.update, job_id, state="needs_look", **fields)
+            announce(services, job_id)
+            return True
+        except BaseException:
+            await ctx.db(release_claim, job_id)
+            raise
+        return True
+    finally:
+        _reidentifying.discard(job_id)
+
+
+async def sweep_lookups(services) -> int:
+    """Run the automatic re-lookups that are due, one at a time."""
+    from . import db
+
+    def due():
+        conn = db.connect(services.config.db_path)
+        try:
+            return cd_rips.due_lookups(conn, utc_now())
+        finally:
+            conn.close()
+
+    done = 0
+    for job_id in await asyncio.to_thread(due):
+        try:
+            done += bool(await reidentify(services, job_id, automatic=True))
+        except Exception:
+            log.exception("cdrip: looking up rip #%s again failed", job_id)
+    return done
 
 
 def sweep_work(conn, work_dir: Path, now: datetime) -> None:

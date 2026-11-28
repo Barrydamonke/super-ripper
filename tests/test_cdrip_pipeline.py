@@ -150,7 +150,7 @@ def test_no_match_goes_to_look(config, conn):
 
 def test_mb_unreachable_goes_to_look(config, conn):
     job_id, row = rip(config, conn, FakeServices(FakeMB(error=True)), NEVERMIND, 12)
-    assert reasons(row) == ["MusicBrainz unreachable"]
+    assert reasons(row)[0].startswith("MusicBrainz was busy")
     assert len(list((config.downloads_dir / str(job_id)).glob("*.flac"))) == 12
 
 
@@ -384,3 +384,120 @@ def test_move_failure_keeps_files_visible(config, conn, monkeypatch):
     row = cd_rips.get(conn, job_id)
     assert row["downloads_path"] == str(rip_dir)  # where the audio actually is
     assert len(cdrip.rip_files(row)) == 12  # moved files were put back
+
+
+# --- Discord events and automatic re-lookup ---------------------------------------------
+
+
+class EventServices(FakeServices):
+    def __init__(self, mb, config):
+        super().__init__(mb)
+        self.config, self.events = config, []
+
+    def cd_event(self, job_id):
+        self.events.append(job_id)
+
+
+def test_cd_events_announced(config, conn):
+    services = EventServices(FakeMB(releases("pressings")), config)
+    job_id, row = rip(config, conn, services, NEVERMIND, 12)
+    assert row["state"] == "filed" and services.events == [job_id]
+    services = EventServices(FakeMB([]), config)
+    job_id, row = rip(config, conn, services, "nomatch", 9)
+    assert services.events == [job_id]
+
+
+def test_mb_busy_plans_automatic_lookup(config, conn):
+    job_id, row = rip(config, conn, FakeServices(FakeMB(error=True)), NEVERMIND, 12)
+    assert row["lookup_due_at"] and row["lookup_attempts"] == 0
+    assert reasons(row)[0].startswith("MusicBrainz was busy; trying again at ")
+    assert reasons(row)[0].endswith("(attempt 1 of 6)")
+
+
+def _services_for_sweep(config, mb):
+    s = EventServices(mb, config)
+    return s
+
+
+def test_due_lookup_files_when_musicbrainz_answers(config, conn):
+    job_id, row = rip(config, conn, FakeServices(FakeMB(error=True)), NEVERMIND, 12)
+    cd_rips.update(conn, job_id, lookup_due_at="2000-01-01T00:00:00+00:00")
+    services = _services_for_sweep(config, FakeMB(releases("pressings")))
+    assert asyncio.run(cdrip.sweep_lookups(services)) == 1
+    row = cd_rips.get(conn, job_id)
+    assert row["state"] == "filed" and row["lookup_due_at"] is None
+    assert services.events == [job_id]
+
+
+def test_lookup_not_run_before_due_and_gives_up_after_six(config, conn):
+    job_id, _ = rip(config, conn, FakeServices(FakeMB(error=True)), NEVERMIND, 12)
+    services = _services_for_sweep(config, FakeMB(error=True))
+    assert asyncio.run(cdrip.sweep_lookups(services)) == 0
+    for n in range(1, 7):
+        cd_rips.update(conn, job_id, lookup_due_at="2000-01-01T00:00:00+00:00")
+        assert asyncio.run(cdrip.sweep_lookups(services)) == 1
+        row = cd_rips.get(conn, job_id)
+        assert row["lookup_attempts"] == n
+        if n < 6:
+            assert row["lookup_due_at"] and f"(attempt {n + 1} of 6)" in reasons(row)[0]
+    assert row["lookup_due_at"] is None
+    assert reasons(row) == ["MusicBrainz unreachable"]
+    assert asyncio.run(cdrip.sweep_lookups(services)) == 0
+
+
+def test_manual_lookup_again_resets_attempts(config, conn):
+    job_id, _ = rip(config, conn, FakeServices(FakeMB(error=True)), NEVERMIND, 12)
+    cd_rips.update(conn, job_id, lookup_attempts=4)
+    services = _services_for_sweep(config, FakeMB(releases("pressings")))
+    assert asyncio.run(cdrip.reidentify(services, job_id, automatic=False)) is True
+    row = cd_rips.get(conn, job_id)
+    assert row["state"] == "filed" and row["lookup_attempts"] == 0
+    assert asyncio.run(cdrip.reidentify(services, job_id, automatic=False)) is False  # no longer waiting
+
+
+def _due(conn, job_id):
+    cd_rips.update(conn, job_id, lookup_due_at="2000-01-01T00:00:00+00:00")
+
+
+def test_crash_in_lookup_keeps_the_retry(config, conn, monkeypatch):
+    job_id, _ = rip(config, conn, FakeServices(FakeMB(error=True)), NEVERMIND, 12)
+    _due(conn, job_id)
+    services = _services_for_sweep(config, FakeMB(error=True))
+
+    async def boom(*a, **k):
+        raise RuntimeError("disk exploded")
+
+    monkeypatch.setattr(cdrip, "_identify", boom)
+    asyncio.run(cdrip.sweep_lookups(services))
+    row = cd_rips.get(conn, job_id)
+    assert row["state"] == "needs_look" and row["lookup_attempts"] == 1
+    assert row["lookup_due_at"] > "2001" and "(attempt 2 of 6)" in reasons(row)[0]
+    cd_rips.update(conn, job_id, lookup_attempts=6)
+    _due(conn, job_id)
+    asyncio.run(cdrip.reidentify(services, job_id, automatic=True))
+    row = cd_rips.get(conn, job_id)
+    assert row["lookup_due_at"] is None and "disk exploded" in reasons(row)[0]
+    assert services.events
+
+
+def test_lookup_with_files_gone_stops_and_says_so(config, conn):
+    import shutil
+    job_id, row = rip(config, conn, FakeServices(FakeMB(error=True)), NEVERMIND, 12)
+    shutil.rmtree(row["downloads_path"])
+    _due(conn, job_id)
+    services = _services_for_sweep(config, FakeMB(error=True))
+    assert asyncio.run(cdrip.reidentify(services, job_id, automatic=True)) is False
+    row = cd_rips.get(conn, job_id)
+    assert row["state"] == "needs_look" and row["lookup_due_at"] is None
+    assert reasons(row) == ["The ripped files are gone; rip the CD again."]
+    assert services.events == [job_id]
+
+
+def test_reconcile_keeps_reasons_of_an_interrupted_lookup(config, conn):
+    job_id, _ = rip(config, conn, FakeServices(FakeMB(error=True)), NEVERMIND, 12)
+    before = cd_rips.get(conn, job_id)["reasons"]
+    conn.execute("UPDATE cd_rips SET state = 'filing' WHERE job_id = ?", (job_id,))
+    conn.commit()
+    cd_rips.reconcile(conn, config.work_dir)
+    row = cd_rips.get(conn, job_id)
+    assert row["state"] == "needs_look" and row["reasons"] == before

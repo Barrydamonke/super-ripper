@@ -450,3 +450,53 @@ def test_a_disc_that_fails_again_after_retry_is_news_again(config, setup):
 
     drive(services, go)
     assert len(sent) == 2
+
+
+_CD_IDS = []
+
+
+def _cd_row(setup_conn, _unused, **fields):
+    from disc_ripper import cd_rips
+    job_id = jobs.enqueue(setup_conn, "serial:A", "rip_cd", {}, uses_drive=True, now="t0")
+    _CD_IDS.append(job_id)
+    cd_rips.ensure(setup_conn, job_id, "disc", NOW)
+    cd_rips.update(setup_conn, job_id, **fields)
+
+
+def test_cd_needs_look_and_filed_messages(config, setup):
+    configure(config)
+    services, sent = make(config)
+    _CD_IDS.clear()
+    _cd_row(setup, 1, state="needs_look", reasons=["no MusicBrainz match"], summary="Unknown album · 9 tracks")
+
+    jid = _CD_IDS[0]
+
+    async def go(s):
+        s.cd_event(jid)
+        s.cd_event(jid)  # same reasons: once
+        from disc_ripper import cd_rips
+        cd_rips.update(setup, jid, reasons=["no MusicBrainz match", "1 track(s) not verified"])
+        s.cd_event(jid)  # reasons changed: again
+        cd_rips.update(setup, jid, state="filed", reasons=[], summary="Nirvana — Nevermind (1991)")
+        s.cd_event(jid)
+        s.cd_event(jid)
+
+    drive(services, go)
+    got = texts(sent)
+    assert len(got) == 3
+    assert "Audio CD needs a look: Unknown album · 9 tracks — no MusicBrainz match." in got[0]
+    assert "no MusicBrainz match; 1 track(s) not verified." in got[1]
+    assert "Filed: Nirvana — Nevermind (1991)" in got[2]
+
+
+def test_cd_needs_look_silent_while_relookup_planned(config, setup):
+    configure(config)
+    services, sent = make(config)
+    _CD_IDS.clear()
+    _cd_row(setup, 2, state="needs_look", reasons=["MusicBrainz was busy"], lookup_due_at="2999-01-01T00:00:00+00:00")
+    drive(services, lambda s: _call(s.cd_event, _CD_IDS[0]))
+    assert sent == []
+
+
+async def _call(fn, *args):
+    fn(*args)

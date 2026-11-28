@@ -309,3 +309,23 @@ def test_resolve_refuses_rip_without_files(music):
     assert r.status_code == 400
     assert conn.execute("SELECT COUNT(*) FROM albums").fetchone()[0] == 0
     assert cd_rips.get(conn, j)["state"] == "needs_look"
+
+
+def test_look_up_again_button_and_route(music):
+    client, conn, config = music
+    j = waiting_rip(conn, config)
+    assert f'/music/{j}/lookup-again' in client.get(f"/music/{j}").text
+    data = json.loads((MB / "discid_pressings.json").read_text(encoding="utf-8"))["releases"]
+    services = client.app.state.services
+
+    class MB_:
+        def lookup_discid(self, disc_id):
+            return data
+
+    services.musicbrainz = MB_()
+    services.cover_fetch = lambda release_id: None
+    r = client.post(f"/music/{j}/lookup-again")
+    assert r.status_code in (200, 303)
+    row = cd_rips.get(conn, j)
+    assert row["state"] == "filed", row["reasons"]
+    assert client.post(f"/music/{j}/lookup-again").status_code == 400  # no longer waiting
