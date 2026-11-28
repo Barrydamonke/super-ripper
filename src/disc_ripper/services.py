@@ -191,6 +191,21 @@ class Services:
         "step": ("discord_every_step", "\u2139\ufe0f", False),
     }
 
+    def forget_notified(self, key: tuple) -> None:
+        """Let an event with this key be posted again (e.g. the owner pressed Retry)."""
+        self._notified.pop(key, None)
+
+    def retried_job(self, row) -> None:
+        """A manual Retry of a job: a later failure of it (or of its disc's rip) is news again."""
+        self.forget_notified(("job_failed", row["id"]))
+        if row["kind"] == "rip_title":
+            try:
+                rip_id = json.loads(row["params"] or "{}").get("rip_id")
+            except ValueError:
+                return
+            if rip_id is not None:
+                self.forget_notified(("job_failed", "rip", rip_id))
+
     def notify_event(self, kind: str, text: str, key: tuple | None = None) -> None:
         """Queue a Discord message for an event, if the webhook is set and that kind is switched on. A key that was
         already posted is skipped. Never blocks and never raises. Call it on the event loop."""
@@ -251,7 +266,7 @@ class Services:
             if row["kind"] == "rip_title":  # a disc whose titles all fail is one problem, not one per title
                 rip_id = json.loads(row["params"]).get("rip_id")
                 if rip_id is not None:
-                    key = ("job_failed", "rip", rip_id)  # once per rip (also after a manual Retry)
+                    key = ("job_failed", "rip", rip_id)  # once per rip until the owner presses Retry
             return [("problem", f"{drive}: {name} failed. {error}".strip(), key)]
         if row["state"] != "done":
             return []

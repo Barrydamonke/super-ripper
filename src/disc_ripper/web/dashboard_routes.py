@@ -521,6 +521,7 @@ async def retry_job(request: Request, job_id: int):
         return HTMLResponse('<p class="error">Unknown job.</p>', status_code=404)
     new_id = await asyncio.to_thread(_with_conn, request, jobs.retry, job_id, utc_now())
     if new_id is not None:
+        _services(request).retried_job(row)
         _services(request).wake(row["drive_id"])
     return await _card(request, row["drive_id"])
 

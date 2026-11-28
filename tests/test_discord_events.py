@@ -435,3 +435,18 @@ def test_encode_pool_tells_about_a_space_wait_once(config):
     go()
     conn.close()
     assert told == [(eid, "Waiting for space")]
+
+
+def test_a_disc_that_fails_again_after_retry_is_news_again(config, setup):
+    configure(config)
+    services, sent = make(config)
+    first = failed_job(setup, kind="rip_title", error="read error", params={"rip_id": 7, "title": 1, "sr_name": "sr0"})
+    second = failed_job(setup, kind="rip_title", error="read error", params={"rip_id": 7, "title": 1, "sr_name": "sr0"})
+
+    async def go(s):
+        await s.job_ended(first)
+        s.retried_job(jobs.get(setup, first))
+        await s.job_ended(second)
+
+    drive(services, go)
+    assert len(sent) == 2
