@@ -68,6 +68,7 @@ async def _undo(flow: Flow, row) -> str:
     old_path = Path(row["old_path"]) if row["old_path"] else None
     recycled = Path(row["recycled_path"]) if row["recycled_path"] else None
     replacing = old_path is not None
+    versioned = bool(row["version_label"])  # a second version: Radarr and its file were never touched
     message = "Undone."
 
     # Nothing is moved onto a file that is already there.
@@ -131,7 +132,7 @@ async def _undo(flow: Flow, row) -> str:
         if folder is not None:
             await asyncio.to_thread(_remove_empty, folder / "extras")
             await asyncio.to_thread(_remove_empty, folder)
-    elif row["movie_id"]:  # the owner already had this movie: leave it, and let Radarr see it has no file
+    elif row["movie_id"] and not versioned:  # the owner already had this movie: leave it, and let Radarr see it has no file
         await _restore_monitored(flow, row)
         await flow.call("command", "RescanMovie", movieId=row["movie_id"])
 
@@ -141,7 +142,7 @@ async def _undo(flow: Flow, row) -> str:
     flow.set(state="undone", message=message)
     flow.set(state="needs_identify", step=film_imports.UNDONE_STEP, message=message, error=None, movie_id=None, encode_id=None,
              new_path=None, old_path=None, old_folder=None, recycled_path=None, extras=[], replace={},
-             imported_at=None, added_by_us=0, prev_monitored=None, auto_retried=0, retry_due_at=None)
+             imported_at=None, added_by_us=0, prev_monitored=None, auto_retried=0, retry_due_at=None, version_label=None)
     return message
 
 

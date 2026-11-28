@@ -6,11 +6,12 @@ import asyncio
 import dataclasses
 import json
 import logging
+import os
 import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
-from . import db, encodes, film_imports, filmid, joblog, presets, settings, video_rips, videofiles
+from . import db, encodes, film_imports, filmid, joblog, presets, settings, versions, video_rips, videofiles
 from .clock import parse_utc, utc_now
 from .jellyfin import JellyfinError
 from .radarr import RadarrError, parse_resolution, parse_runtime, to_candidate
@@ -318,27 +319,34 @@ class Flow:
             return
         movie = await self.call("movie", row["movie_id"])
         if settings.get(self.conn, "tidy_folders_on_replace"):
-            lookup = await self.call("lookup_tmdb", row["tmdb_id"])
-            wanted = filmid.folder_name(to_candidate(lookup))
-            if PurePosixPath(movie["path"].replace("\\", "/")).name != wanted:
-                root = movie.get("rootFolderPath") or str(Path(movie["path"]).parent)
-                target = str(Path(root) / wanted)
-                await self.call("update_movie", {**movie, "path": target}, move_files=True)
-                after = await wait_for_folder_move(self, row["movie_id"], target)
-                self.log.write(f"folder tidied: {movie['path']} -> {after['path']}")
-                movie = after
-            else:  # an earlier try saved the path; the files may not have followed yet
-                shown = (movie.get("movieFile") or {}).get("path")
-                if shown and not (Path(shown).is_relative_to(Path(movie["path"]))
-                                  and await asyncio.to_thread(Path(shown).exists)):
-                    movie = await wait_for_folder_move(self, row["movie_id"], movie["path"])
+            movie = await self.follow_folder(row["movie_id"], row["tmdb_id"], movie)
         have = (movie.get("movieFile") or {}).get("path")
         if have and have != row["new_path"] and await asyncio.to_thread(Path(have).exists):
             with self.conn:
                 self.conn.execute("UPDATE encodes SET imported_path = ? WHERE id = ?", (have, row["encode_id"]))
             self.set(new_path=have)
 
-    async def _step_extras(self) -> None:
+    async def follow_folder(self, movie_id: int, tmdb_id: int, movie: dict) -> dict:
+        """Rename the film's folder to Radarr's own name for it (Radarr moves the files), waiting until they follow.
+        Returns the movie as Radarr then shows it."""
+        lookup = await self.call("lookup_tmdb", tmdb_id)
+        wanted = filmid.folder_name(to_candidate(lookup))
+        if PurePosixPath(movie["path"].replace("\\", "/")).name != wanted:
+            root = movie.get("rootFolderPath") or str(Path(movie["path"]).parent)
+            target = str(Path(root) / wanted)
+            await self.call("update_movie", {**movie, "path": target}, move_files=True)
+            after = await wait_for_folder_move(self, movie_id, target)
+            self.log.write(f"folder tidied: {movie['path']} -> {after['path']}")
+            return after
+        # an earlier try saved the path; the files may not have followed yet
+        shown = (movie.get("movieFile") or {}).get("path")
+        if shown and not (Path(shown).is_relative_to(Path(movie["path"])) and await asyncio.to_thread(Path(shown).exists)):
+            return await wait_for_folder_move(self, movie_id, movie["path"])
+        return movie
+
+    async def _step_extras(self, claim_existing: bool = True) -> None:
+        """Copy the disc's extras next to the film. `claim_existing` False (a second version): an extra that is
+        already there belongs to the film, not to this import, so Undo must not remove it."""
         row = self.row()
         folder = Path(row["new_path"]).parent / "extras"
         copied = json.loads(row["extras"] or "[]")  # a resumed step keeps what it already copied
@@ -350,8 +358,9 @@ class Flow:
             if same.is_file() and same.stat().st_size == src.stat().st_size:
                 # already in the library (an Undo after clean-up leaves extras there): use it, don't copy again
                 self.log.write(f"extras: {src.name} is already in the library; kept")
-                copied.append(str(same))
-                self.set(extras=copied)
+                if claim_existing:
+                    copied.append(str(same))
+                    self.set(extras=copied)
                 continue
             dest = self._free_name(folder, src.name)
             if dest.name != src.name:
@@ -530,6 +539,182 @@ async def approve_replace(services, rip_id: int, typed: str = "") -> str | None:
         return await _run(services, rip_id, "encode", before)
 
     return await _locked(services, rip_id, work)
+
+
+# -- second versions ----------------------------------------------------------------------
+
+NOT_WAITING = "This rip isn't waiting to replace a film."
+FORMAT_FIX = ("Radarr's file name still doesn't start with the folder name and ' - '. In Radarr, open "
+              "Settings > Media Management > Standard Movie Format and put ' - ' after the title and year.")
+
+
+class _Refuse(Exception):
+    """The second version can't be added now; the message is shown and the row goes back to waiting."""
+
+
+def _last_name(path: str) -> str:
+    return PurePosixPath(str(path).replace("\\", "/")).name
+
+
+async def version_preview(services, rip_id: int) -> dict:
+    """What adding a second version would do, for the waiting screen. {"error": text} when it can't be offered.
+    Reads Radarr and the folder; changes nothing."""
+    client = services.radarr()
+    if client is None:
+        return {"error": NO_RADARR}
+    flow = Flow(services, client, rip_id)
+    try:
+        row = flow.row()
+        if row is None or row["state"] != "needs_replace_ok" or not row["movie_id"]:
+            return {"error": NOT_WAITING}
+        try:
+            movie = await flow.call("movie", row["movie_id"])
+            have = (movie.get("movieFile") or {}).get("path")
+            if not have:
+                return {"error": "Radarr has no file for this film."}
+            enc = flow.pick_encode()
+            folder, file = _last_name(movie["path"]), _last_name(have)
+            eligible = versions.is_eligible(folder, file)
+            renames, new_folder, new_file = [], folder, file
+            if not eligible:
+                wanted = filmid.folder_name(to_candidate(await flow.call("lookup_tmdb", row["tmdb_id"])))
+                if wanted != folder:
+                    renames.append({"old": folder, "new": wanted})
+                    new_folder = wanted
+                for item in await flow.call("rename_preview", row["movie_id"]):
+                    renames.append({"old": _last_name(item["existingPath"]), "new": _last_name(item["newPath"])})
+                    if _last_name(item["existingPath"]) == file:
+                        new_file = _last_name(item["newPath"])
+            try:
+                info = await asyncio.to_thread(videofiles.PROBE, Path(enc["output"]))
+                height = info.height if info.height > 0 else None
+            except Exception:  # ffprobe missing or the file unreadable: suggest without a resolution
+                height = None
+            listing = await asyncio.to_thread(_names_in, Path(movie["path"]))
+            names = [new_file if n == file else n for n in listing]
+            if new_file not in names:
+                names.append(new_file)
+        except (RadarrError, FlowError, OSError) as exc:
+            return {"error": str(exc)}
+        labels = versions.labels_in(new_folder, names)
+        suggested = versions.suggest_label(enc["disc_type"], height)
+        problem = None if versions.is_eligible(new_folder, new_file) else FORMAT_FIX
+        return {"folder": folder, "file": file, "eligible": eligible, "renames": renames, "height": height,
+                "suggested": suggested, "labels": labels, "problem": problem,
+                "default": versions.default_version([*labels, suggested])}
+    finally:
+        flow.close()
+
+
+def _names_in(folder: Path) -> list[str]:
+    return [p.name for p in folder.iterdir()] if folder.is_dir() else []
+
+
+def _place(src: Path, target: Path) -> None:
+    """Put `src` at `target` through a temporary name in the same folder, so a crash never leaves a half
+    file under the final name. A rename on one filesystem, else a copy."""
+    partial = target.with_name(f".{target.name}.partial")
+    try:
+        try:
+            os.replace(src, partial)
+        except OSError:  # another filesystem (or the move failed): copy, then drop the source
+            shutil.copy2(src, partial)
+            os.replace(partial, target)
+            src.unlink(missing_ok=True)
+        else:
+            os.replace(partial, target)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+async def add_version(services, rip_id: int, label: str, confirm_renames: bool = False) -> str | None:
+    """Keep the film's file and add this rip's encode beside it as a second version (Jellyfin groups files
+    named "<folder> - <label>.mkv"). Returns why it can't, or None. Radarr is only asked to rename."""
+    client = services.radarr()
+    if client is None:
+        return NO_RADARR
+
+    async def work():
+        flow = Flow(services, client, rip_id)
+        woken: list[int] = []
+        try:
+            row = flow.row()
+            if row is None or row["state"] != "needs_replace_ok" or not row["movie_id"]:
+                return NOT_WAITING
+            if (problem := versions.check_label(label)) is not None:
+                return problem
+            if not film_imports.claim(flow.conn, rip_id, row["tmdb_id"], utc_now()):
+                return OTHER_IMPORTING + "; try again when it is done."
+            before = {"step": row["step"], "message": row["message"]}
+            flow.set(step="version", error=None, message="")
+            flow.log.write(f"adding a second version: {label!r}")
+            try:
+                await _add_version(flow, row, label, confirm_renames)
+            except (_Refuse, RadarrError, FlowError, OSError) as exc:
+                reason = str(exc) or type(exc).__name__
+                flow.log.write(f"second version stopped: {reason}")
+                flow.set(state="needs_replace_ok", error=None, **before)
+                return reason
+            except BaseException:
+                flow.set(state="needs_replace_ok", error=None, **before)
+                raise
+            woken = [r["rip_id"] for r in film_imports.waiting_for(flow.conn, row["tmdb_id"])]
+            return None
+        finally:
+            flow.close()
+            for waiting in woken:
+                _spawn(services, _wake(services, waiting), f"film import {waiting}")
+
+    return await _locked(services, rip_id, work)
+
+
+async def _add_version(flow: Flow, row, label: str, confirm_renames: bool) -> None:
+    movie = await flow.call("movie", row["movie_id"])
+    have = (movie.get("movieFile") or {}).get("path")
+    if not have:
+        raise _Refuse("Radarr has no file for this film.")
+    folder_name, file_name = _last_name(movie["path"]), _last_name(have)
+    if not versions.is_eligible(folder_name, file_name):
+        if not confirm_renames:
+            raise _Refuse("Confirm the renames first.")
+        flow.log.write("renames confirmed")
+        movie = await flow.follow_folder(row["movie_id"], row["tmdb_id"], movie)
+        items = await flow.call("rename_preview", row["movie_id"])
+        if items:
+            command_id = await flow.call("command", "RenameFiles", movieId=row["movie_id"],
+                                         files=[i["movieFileId"] for i in items])
+            await flow._wait_for(command_id)
+            flow.log.write(f"Radarr renamed {len(items)} file(s)")
+        movie = await flow.call("movie", row["movie_id"])
+        have = (movie.get("movieFile") or {}).get("path") or ""
+        folder_name, file_name = _last_name(movie["path"]), _last_name(have)
+        if not versions.is_eligible(folder_name, file_name):
+            raise _Refuse(FORMAT_FIX)
+    folder = Path(movie["path"])
+    if not await asyncio.to_thread(folder.is_dir):
+        raise _Refuse(f"The film's folder isn't visible to the ripper at {folder}.")
+    enc = flow.pick_encode()
+    source = Path(enc["output"])
+    target = folder / versions.version_name(folder_name, label, source.suffix)
+    if await asyncio.to_thread(target.exists):
+        raise _Refuse(f"A file named {target.name} is already in the film's folder.")
+    await asyncio.to_thread(_place, source, target)
+    flow.log.write(f"second version placed: {target}")
+    flow.set(encode_id=enc["id"], version_label=label, old_path=None, old_folder=None, recycled_path=None)
+    flow._imported(enc, str(target))
+    flow.set(step="extras")
+    message = ""
+    try:
+        await flow._step_extras(claim_existing=False)
+    except OSError as exc:  # the version is in place; the extras are a bonus
+        flow.log.write(f"extras failed: {exc}")
+        message = "Added, but some extras couldn't be copied."
+    flow.log.write("done")
+    flow.set(state="imported", step="done", imported_at=utc_now(), message=message, error=None,
+             auto_retried=0, retry_due_at=None)
+    if flow.services.jellyfin() is not None:
+        flow.services.refresher.trigger()
 
 
 # -- entry points -------------------------------------------------------------------------

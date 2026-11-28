@@ -260,3 +260,11 @@ def test_a_malformed_url_is_not_unreachable():
     with pytest.raises(RadarrError) as caught:
         _client_failing_with(ValueError("unknown url type"))._call("GET", "/x")
     assert caught.value.unreachable is False
+
+
+def test_rename_preview_and_rename_command():
+    items = [{"movieId": 5, "movieFileId": 9, "existingPath": "Old.mkv", "newPath": "Elf (2003) - Bluray.mkv"}]
+    c, fake = client({("GET", "/api/v3/rename?movieId=5"): items, ("POST", "/api/v3/command"): {"id": 7}})
+    assert c.rename_preview(5) == items
+    assert c.command("RenameFiles", movieId=5, files=[9]) == 7
+    assert json.loads(fake.calls[1][3]) == {"name": "RenameFiles", "movieId": 5, "files": [9]}
