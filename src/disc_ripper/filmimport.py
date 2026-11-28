@@ -658,6 +658,16 @@ def _place(src: Path, target: Path) -> None:
 
 
 async def add_version(services, rip_id: int, label: str, confirm_renames: bool = False) -> str | None:
+    """Add a second version (see _add_version_now). It runs as its own tracked task: if the caller is cancelled
+    (a browser that went away), the rename and the move still finish and the row ends up right."""
+    task = asyncio.create_task(_add_version_now(services, rip_id, label, confirm_renames),
+                               name=f"film version {rip_id}")
+    services._import_tasks.add(task)
+    task.add_done_callback(services._import_tasks.discard)
+    return await asyncio.shield(task)
+
+
+async def _add_version_now(services, rip_id: int, label: str, confirm_renames: bool = False) -> str | None:
     """Keep the film's file and add this rip's encode beside it as a second version (Jellyfin groups files
     named "<folder> - <label>.mkv"). Returns why it can't, or None. Radarr is only asked to rename."""
     client = services.radarr()

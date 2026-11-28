@@ -363,3 +363,23 @@ def test_restart_recovers_an_interrupted_version(config, setup, tmp_path, monkey
     film_imports.update(setup, rip, NOW, state="importing")
     asyncio.run(filmimport.resume_after_restart(services))
     assert row_of(setup, rip)["state"] == "imported" and target.is_file()
+
+
+def test_cancelling_the_caller_does_not_cancel_the_add(config, setup, tmp_path, monkeypatch):
+    rip, eid, services, fake, movie, old = waiting(config, setup, tmp_path, monkeypatch)
+    fake.block_on = "movie"
+
+    async def go():
+        request = asyncio.create_task(filmimport.add_version(services, rip, "DVD 480p", False))
+        while not fake.entered.is_set():
+            await asyncio.sleep(0.01)
+        request.cancel()  # the browser went away
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        fake.release.set()
+        await asyncio.gather(*list(services._import_tasks))
+
+    asyncio.run(go())
+    row = row_of(setup, rip)
+    assert row["state"] == "imported" and row["version_label"] == "DVD 480p"
+    assert Path(row["new_path"]).is_file()
