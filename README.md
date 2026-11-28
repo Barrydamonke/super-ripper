@@ -219,6 +219,12 @@ Import steps run in the background and never hold the shutdown guard. The file i
 
 When a second rip of the same film waits and then carries on, it goes through the replace rule. With Ask before replacing off and all checks passing, it replaces automatically.
 
+**Second versions.** When a rip waits to replace a film, **Add as second version** keeps the film's file and puts this rip's encode beside it, for example a DVD next to a Blu-ray. Open it, check the name (suggested from the disc and the encode's height, like `DVD 576p`), and press **Add**.
+- The file is named `<film folder> - <name>.mkv`, for example `Elf (2003) - DVD 576p.mkv`. Jellyfin groups files named like this into one film with a version picker.
+- Jellyfin plays the version with the highest resolution in its name first (`1080p` before `576p`); names without one come after, in alphabetical order. The form says which one that will be.
+- Jellyfin only groups files when the film's folder and existing file already follow that pattern. If they don't, the form lists the renames Radarr will make (folder and file) and offers **Confirm renames and add**. Nothing is renamed until you confirm. If Radarr's Standard Movie Format would still not produce `<folder> - <name>`, the form says so; in Radarr, open Settings, Media Management, Standard Movie Format and put ` - ` after the title and year.
+- Radarr only knows about the first file. It won't rename or upgrade the second one, and deleting the film in Radarr with its files deletes both. The film stays unmonitored. Undo moves the second file back to downloads and leaves Radarr's file alone.
+
 Encodes that finished before Radarr was set up are imported automatically once Radarr is set up, unless their downloads folder was deleted (deleting it discards the rip).
 
 **Undo, Skip and the folder tidy.**

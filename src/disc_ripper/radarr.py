@@ -180,6 +180,10 @@ class Radarr:
     def command(self, name: str, **body) -> int:
         return int(self._call("POST", "/api/v3/command", {"name": name, **body})["id"])
 
+    def rename_preview(self, movie_id: int) -> list[dict]:
+        """The renames Radarr would make for a film's files (items: movieFileId, existingPath, newPath)."""
+        return self._call("GET", f"/api/v3/rename?movieId={int(movie_id)}") or []
+
     def command_status(self, command_id: int) -> str:
         return str(self._call("GET", f"/api/v3/command/{int(command_id)}").get("status", ""))
 

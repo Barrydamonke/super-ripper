@@ -378,7 +378,9 @@ class Services:
                 self.notify_event("problem", f"Import of {name} failed. {error}".strip(),
                                   ("import_failed", rip_id, row["updated_at"]))
             elif state == "imported":
-                self.notify_event("finished", f"Imported: {name}", ("imported", rip_id, row["imported_at"]))
+                text = (f"Added a second version of {name}: {row['version_label']}" if row["version_label"]
+                        else f"Imported: {name}")
+                self.notify_event("finished", text, ("imported", rip_id, row["imported_at"]))
             elif state == "in_jellyfin":
                 self.notify_event("finished", f"In Jellyfin: {name}", ("in_jellyfin", rip_id))
         except Exception:

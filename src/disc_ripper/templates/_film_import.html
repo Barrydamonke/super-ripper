@@ -82,6 +82,10 @@
       <button type="submit">Replace</button>
     </form>
     {{ post_button("/films/skip", rip, "Skip", "Delete this rip? Its files in downloads will be removed.") }}
+    <details class="second-version" id="version-{{ rip.rip_id }}" hx-preserve>
+      <summary hx-get="/films/{{ rip.rip_id }}/version" hx-trigger="click once" hx-target="#version-body-{{ rip.rip_id }}">Add as second version</summary>
+      <div id="version-body-{{ rip.rip_id }}" class="hint">Loading...</div>
+    </details>
     {{ different_film(rip) }}
   {% elif state == "importing" %}
     <p>Importing {{ imp.title }}{% if imp.year %} ({{ imp.year }}){% endif %}{% if imp.step %} <span class="hint">(step: {{ imp.step }})</span>{% endif %} {{ log_link(rip) }}</p>

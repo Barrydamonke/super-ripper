@@ -31,6 +31,7 @@ class FakeRadarr:
         self.recycle = base / "library" / "recycle"
         self.move_delay = 0  # >0: a folder move (moveFiles=true) finishes only after this many later movie() calls
         self._pending_moves: list[dict] = []
+        self.rename_format = "{folder} - Bluray"  # what Radarr's Standard Movie Format makes of a file name
         self.bin_set = True  # False: Radarr has no recycle bin, so a replaced file is deleted
         for folder in (self.root, self.other_root, self.recycle):
             folder.mkdir(parents=True)
@@ -174,6 +175,18 @@ class FakeRadarr:
                  "languages": [{"id": 1, "name": "English"}], "rejections": []}
                 for f in sorted(Path(folder).glob("*.mkv"))]
 
+    def rename_preview(self, movie_id: int) -> list[dict]:
+        self._enter("rename_preview", "GET", f"/api/v3/rename?movieId={movie_id}")
+        movie = self.movies[int(movie_id)]
+        have = (movie.get("movieFile") or {}).get("path")
+        if not have:
+            return []
+        new = self.rename_format.format(folder=movie["folder"]) + Path(have).suffix
+        if new == Path(have).name:
+            return []
+        return [{"movieId": movie["id"], "movieFileId": 100 + movie["id"], "existingPath": Path(have).name,
+                 "newPath": new}]
+
     def command(self, name: str, **body) -> int:
         self._enter("command", "POST", "/api/v3/command")
         command_id = next(self._ids)
@@ -196,6 +209,14 @@ class FakeRadarr:
                 movie["hasFile"] = True
                 movie["movieFile"] = {"path": str(target), "size": target.stat().st_size,
                                       "mediaInfo": {"resolution": "1920x1080", "runTime": "1:40:00"}}
+        elif name == "RenameFiles":
+            movie = self.movies[body["movieId"]]
+            for item in self.rename_preview(body["movieId"]):
+                if item["movieFileId"] in body["files"]:
+                    old = Path(movie["movieFile"]["path"])
+                    new = old.with_name(item["newPath"])
+                    old.rename(new)
+                    movie["movieFile"] = {**movie["movieFile"], "path": str(new)}
         elif name == "RescanMovie":
             movie = self.movies[body["movieId"]]
             found = sorted(Path(movie["path"]).glob("*.mkv")) if Path(movie["path"]).is_dir() else []

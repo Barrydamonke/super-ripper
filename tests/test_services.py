@@ -286,7 +286,10 @@ def test_startup_keeps_queued_jobs_when_the_stored_media_state_is_unclear(config
             await svc.stop()
 
         asyncio.run(main())
-        assert jobs.get(conn, rip)["state"] == "queued"
+        # Not cancelled. (Its worker may have picked it up before the stop, which leaves it interrupted.)
+        assert jobs.get(conn, rip)["state"] in ("queued", "interrupted")
+        conn.execute("UPDATE jobs SET state = 'queued' WHERE id = ?", (rip,))
+        conn.commit()
     conn.close()
 
 

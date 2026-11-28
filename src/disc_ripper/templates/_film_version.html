@@ -1,0 +1,21 @@
+{#- The second-version form, loaded when its details is opened. Expects `rip_id`, `preview` (filmimport.version_preview) and `error`. -#}
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% if preview.error is defined %}
+  {% if not error or preview.error != error %}<p class="error">{{ preview.error }}</p>{% endif %}
+{% else %}
+  <form class="inline" hx-post="/films/version" hx-target="#films" hx-disabled-elt="find button">
+    <input type="hidden" name="rip_id" value="{{ rip_id }}">
+    <label>Name for this version
+      <input type="text" name="label" value="{{ label or preview.suggested }}" size="24" maxlength="60" autocomplete="off"></label>
+    <p class="hint">Jellyfin will play '{{ preview.default }}' by default.</p>
+    {% if preview.problem %}<p class="error">{{ preview.problem }}</p>{% endif %}
+    {% if not preview.eligible %}
+      <p>Radarr has to rename these first, so Jellyfin can tell the versions apart:</p>
+      <ul>{% for r in preview.renames %}<li>{{ r.old }} &rarr; {{ r.new }}</li>{% endfor %}</ul>
+      <input type="hidden" name="confirm" value="1">
+      <button type="submit">Confirm renames and add</button>
+    {% else %}
+      <button type="submit">Add</button>
+    {% endif %}
+  </form>
+{% endif %}

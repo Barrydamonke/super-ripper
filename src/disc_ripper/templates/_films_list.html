@@ -10,6 +10,7 @@
   {% for imp in recent %}
     <div class="recent-row">
       <strong>{{ imp.title }}</strong>{% if imp.year %} ({{ imp.year }}){% endif %} · rip {{ imp.rip_id }} · {{ imp.imported_at|day }}
+      {% if imp.version_label %}· second version: {{ imp.version_label }}{% endif %}
       {% if imp.replaced %}
         · replaced {{ imp.replace.old.resolution or "?" }}{% if imp.replace.old.size %}, {{ imp.replace.old.size|gb }}{% endif %}
         with {{ imp.replace.new.resolution or "?" }}{% if imp.replace.new.size %}, {{ imp.replace.new.size|gb }}{% endif %}
