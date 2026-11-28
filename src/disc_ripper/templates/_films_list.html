@@ -1,5 +1,9 @@
 {% if oob %}<div id="films-notice" hx-swap-oob="true">{% if error %}<p class="error">{{ error }}</p>{% endif %}{% if notice %}<p class="ok">{{ notice }}</p>{% endif %}</div>{% endif %}
 {% if not radarr_set_up %}<p class="hint radarr-note">{{ no_radarr }}</p>{% endif %}
+{% if failed_imports and radarr_set_up %}
+<p class="retry-all"><button hx-post="/films/import/retry-all" hx-target="#films" hx-disabled-elt="this"
+  hx-confirm="Retry {{ failed_imports }} failed import{{ '' if failed_imports == 1 else 's' }}, one at a time?">Retry all failed imports ({{ failed_imports }})</button></p>
+{% endif %}
 {% if recent %}
 <section class="recently-imported">
   <h2>Recently imported</h2>

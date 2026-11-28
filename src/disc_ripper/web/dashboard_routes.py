@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
-from .. import busy, cd_rips, db, drives, joblog, jobs, makemkv, presets, schedule_source, settings, video_rips
+from .. import busy, cd_rips, db, drives, film_imports, joblog, jobs, makemkv, presets, schedule_source, settings, summary, video_rips
 from .. import titles as titles_mod
 from ..cdtoc import musicbrainz_disc_id
 from ..clock import utc_now
@@ -124,6 +124,32 @@ def _video_context(conn: sqlite3.Connection, drive_row: sqlite3.Row, grouped, co
     return ctx
 
 
+def job_names(conn: sqlite3.Connection, job_rows) -> dict[int, str]:
+    """A readable name for each job: the film or disc it is about, plus the title's role for rip_title."""
+    names = {}
+    for job in job_rows:
+        try:
+            params = json.loads(job["params"] or "{}")
+        except ValueError:
+            params = {}
+        kind = job["kind"]
+        if kind == "rip_title":
+            name = film_imports.rip_name(conn, params.get("rip_id"), params.get("fingerprint")) or "Disc"
+            number = params.get("title")
+            word = {"main": "main title", "title": "title"}.get(params.get("role"), "extra")
+            if word != "main title" and number is not None:
+                word = f"{word} {number}"
+            names[job["id"]] = name if word == "extra" else f"{name} ({word})"
+        elif kind == "scan_video":
+            names[job["id"]] = f"Scan of {params.get('label') or 'disc'}"
+        elif kind == "rip_cd":
+            row = cd_rips.get(conn, job["id"])
+            names[job["id"]] = (row["summary"] if row is not None and row["summary"] else "Audio CD")
+        else:
+            names[job["id"]] = f"{kind} job #{job['id']}"
+    return names
+
+
 def render_drive_card(
     conn: sqlite3.Connection, drive_row: sqlite3.Row, now: datetime, *, error: str | None = None,
     config, dvd_wait_pending=None, drive_wedged=None,
@@ -151,6 +177,7 @@ def render_drive_card(
         disc=disc,
         blocking=blocking,
         rips=rips,
+        names=job_names(conn, [j for j in (grouped.running, *grouped.queued, *grouped.recent) if j is not None]),
         **_video_context(conn, drive_row, grouped, config),
         wedged=bool(drive_wedged and drive_wedged(drive_row["id"])),
         dvd_waiting=bool(dvd_wait_pending and dvd_wait_pending(drive_row["id"])),
@@ -159,6 +186,13 @@ def render_drive_card(
         running_past_grace=_past_grace(guard, running_finish),
         new_job_past_grace=_past_grace(guard, now + timedelta(minutes=DEFAULT_TEST_MINUTES)),
     )
+
+
+def render_summary(conn: sqlite3.Connection, now: datetime, drive_wedged=None) -> str:
+    wedged = set()
+    if drive_wedged:
+        wedged = {r["id"] for r in drives.list_drives(conn) if r["present"] and r["enabled"] and drive_wedged(r["id"])}
+    return templates.get_template("_run_summary.html").render(summary=summary.run_summary(conn, now, wedged))
 
 
 def render_guard(conn: sqlite3.Connection, now: datetime) -> str:
@@ -219,7 +253,8 @@ def _dashboard_sync(conn, config, dvd_wait_pending=None, drive_wedged=None) -> d
     ]
     from .films_routes import render_encodes
 
-    return {"cards": cards, "guard_html": render_guard(conn, now), "encodes_html": render_encodes(conn),
+    return {"cards": cards, "guard_html": render_guard(conn, now),
+            "summary_html": render_summary(conn, now, drive_wedged), "encodes_html": render_encodes(conn),
             "default_minutes": DEFAULT_TEST_MINUTES, "show_test_jobs": settings.get(conn, "show_test_jobs")}
 
 
@@ -486,6 +521,7 @@ async def retry_job(request: Request, job_id: int):
         return HTMLResponse('<p class="error">Unknown job.</p>', status_code=404)
     new_id = await asyncio.to_thread(_with_conn, request, jobs.retry, job_id, utc_now())
     if new_id is not None:
+        _services(request).retried_job(row)
         _services(request).wake(row["drive_id"])
     return await _card(request, row["drive_id"])
 
@@ -505,6 +541,7 @@ async def event_stream(svc: Services, request) -> AsyncIterator[str]:
             yield format_sse(f"drive-{card['key']}", card["html"])
         yield format_sse("encodes", burst["encodes_html"])
         yield format_sse("films", burst["films_html"])
+        yield format_sse("summary", burst["summary_html"])
         while not sub.dropped and not await request.is_disconnected():
             try:
                 name, data = await asyncio.wait_for(sub.queue.get(), KEEPALIVE_SECONDS)

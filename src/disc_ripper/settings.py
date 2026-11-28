@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from . import notify
+
 INTERNAL_PREFIX = "internal."
 DEFAULT_VIDEO_SELECTION = "-sel:all,+sel:video,+sel:audio,+sel:subtitle,-sel:mvcvideo,=100:all,-10:eng"
 _TRUE_VALUES = {"on", "true", "1"}
@@ -138,6 +140,31 @@ SETTINGS: tuple[SettingDef, ...] = (
         group="Jellyfin",
     ),
     SettingDef(
+        "discord_webhook_url", "Discord webhook address", "secret", "",
+        help="Posts short messages to a Discord channel. In Discord: channel settings → Integrations → Webhooks → "
+             "New Webhook → Copy Webhook URL. Never shown again once saved. Blank: no messages.",
+        group="Discord",
+    ),
+    SettingDef(
+        "discord_mention", "Discord user to ping", "text", "",
+        help="Pings only on problems and when something needs you. A user ID (digits only; turn on Developer Mode in "
+             "Discord's Advanced settings, then right-click your name → Copy User ID), or role:<id> for a role. "
+             "Blank: no ping.",
+        group="Discord",
+    ),
+    SettingDef("discord_problems", "Tell me about problems", "bool", True,
+               help="A rip, encode or import failed, a drive is stuck, or there is no room to start.",
+               group="Discord"),
+    SettingDef("discord_needs_you", "Tell me when something needs me", "bool", True,
+               help="A disc is held, a film needs identifying, or a replace needs your OK.",
+               group="Discord"),
+    SettingDef("discord_film_finished", "Tell me when a film is finished", "bool", True,
+               help="A film is imported, and when it shows up in Jellyfin.",
+               group="Discord"),
+    SettingDef("discord_every_step", "Tell me about every step", "bool", False,
+               help="Also post when a disc goes in, a rip starts or ends, and an encode starts or ends.",
+               group="Discord"),
+    SettingDef(
         "cd_rip_mode", "CD rip mode", "choice", "secure",
         help="Secure re-reads every sector until it is sure (slower; best for scratched discs).",
         choices=(("secure", "Secure (re-read until sure)"), ("fast", "Fast")),
@@ -233,8 +260,12 @@ def _parse_one(definition: SettingDef, raw: str | None) -> Any:
         return raw is not None and raw.strip().lower() in _TRUE_VALUES
     text = (raw or "").strip()
     if definition.kind == "secret":
+        if definition.key == "discord_webhook_url" and text and not text.startswith(notify.WEBHOOK_PREFIXES):
+            raise ValueError("Must be a Discord webhook address (https://discord.com/api/webhooks/...).")
         return text
     if definition.kind == "text":
+        if definition.key == "discord_mention" and not notify.valid_mention(text):
+            raise ValueError("Must be digits only (a user ID), or role: followed by digits.")
         if "\n" in text or "\r" in text:
             raise ValueError("Must be a single line.")
         if len(text) > 2000:

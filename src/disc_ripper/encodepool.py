@@ -1,4 +1,4 @@
-"""The global encode pool: `encode_slots` workers taking queued encodes oldest first.
+"""The global encode pool: `encode_slots` workers taking queued encodes in encodes.QUEUE_ORDER.
 
 Like the per-drive runner, but encodes belong to no drive. Before an encode starts
 it must fit the shutdown schedule (guard) and the work budget (space); otherwise it
@@ -37,6 +37,9 @@ ASPECT_TOLERANCE = 0.02
 CHECK_FAILED = "The encode failed its check:"
 SEE_LOG = "See the log for the encoder's messages."
 TRACKS_WRONG = "The encode's tracks don't match the preset:"
+
+
+HEAD_LOOKAHEAD = 20  # queued encodes looked at behind a head that has to wait
 
 
 def _read_settings(conn):
@@ -283,6 +286,7 @@ class EncodePool:
         self.notifier = notifier
         self.space = space
         self.services = services
+        self._wait_is_space = False
         self.recheck_seconds = recheck_seconds
         self.now = now
         self.set_progress = encodes.set_progress  # what JobContext.report writes through
@@ -360,6 +364,23 @@ class EncodePool:
         for event in self._wakeups:
             event.set()
 
+    async def run_next(self, encode_id: int) -> bool:
+        done = await self.db(encodes.run_next, encode_id)
+        if done:
+            await self.notify()
+            self.wake()
+        return done
+
+    async def cancel_all_queued(self) -> int:
+        """Cancel everything queued; running encodes are not touched."""
+        ids = await self.db(encodes.cancel_all_queued, utc_now())
+        if ids:
+            await self.notify()
+            self.wake()
+            for encode_id in ids:
+                await self._tell_done(encode_id)
+        return len(ids)
+
     async def cancel(self, encode_id: int) -> bool:
         result = await self.db(encodes.cancel_queued, encode_id, utc_now())
         if result == "cancelled":
@@ -425,7 +446,7 @@ class EncodePool:
             settings.get(conn, "work_budget_gb"),
             settings.get(conn, "cache_min_free_gb"),
         )
-        return ("wait", reason) if reason else ("start", "")
+        return ("wait_space", reason) if reason else ("start", "")
 
     def _try_start(self, conn: sqlite3.Connection) -> tuple[sqlite3.Row | None, str, str]:
         row = encodes.next_queued(conn)
@@ -439,6 +460,20 @@ class EncodePool:
                        "Edit the preset, then Retry.")
             log.warning("encodes: #%s: %s", row["id"], message)
             verdict = "too_long"  # the same ending: failed at once, the queue moves on
+        self._wait_is_space = verdict == "wait_space"
+        if verdict in ("wait", "wait_space"):
+            # Don't let a head that doesn't fit (the session, the space) hold up what is behind it.
+            if row["message"] != message:
+                encodes.wait(conn, row["id"], message)
+            for other in encodes.queued(conn)[1:HEAD_LOOKAHEAD + 1]:
+                try:
+                    other_verdict, _ = self._decide(conn, other)
+                except ValueError:
+                    continue
+                if other_verdict == "start" and encodes.start(conn, other["id"], utc_now()):
+                    return other, "start", ""
+            verdict = "wait_changed" if row["message"] != message else "wait"
+            return row, verdict, message
         if verdict == "start":
             if not encodes.start(conn, row["id"], utc_now()):
                 return None, "retry", ""  # cancelled while we were checking
@@ -460,6 +495,7 @@ class EncodePool:
             if slot >= self._target:  # a shrink landed while this slot waited for the lock
                 return
             row, outcome, message = await self.db(self._try_start)
+            space_wait = self._wait_is_space  # read under the lock: another slot may run _try_start next
         if outcome == "idle":
             await self._wait(slot, None)
         elif outcome == "retry":
@@ -471,6 +507,13 @@ class EncodePool:
         elif outcome in ("wait", "wait_changed"):
             if outcome == "wait_changed":
                 await self.notify()
+                if space_wait:  # only the first time it waits for space, not every recheck
+                    hook = getattr(self.services, "encode_space_wait", None)
+                    if hook is not None:
+                        try:
+                            await hook(row["id"], message)
+                        except Exception:
+                            log.exception("encodes: telling about the space wait of #%s failed", row["id"])
             await self._wait(slot, self.recheck_seconds)  # the schedule and free space change with time
         else:
             await self._run(row)
@@ -491,6 +534,12 @@ class EncodePool:
         encode_id = row["id"]
         self.space.invalidate()  # it is about to write into /work
         await self.notify()
+        hook = getattr(self.services, "encode_started", None)
+        if hook is not None:
+            try:
+                await hook(encode_id)
+            except Exception:
+                log.exception("encodes: telling about the start of #%s failed", encode_id)
         log.info("encodes: started #%s (%s)", encode_id, row["preset_name"])
         ctx = JobContext(self, encode_id, "", {}, log=joblog.JobLog(self._log_path(encode_id)))
         ctx.log.write(f"encode #{encode_id} ({row['preset_name']}) started: {row['source']}")

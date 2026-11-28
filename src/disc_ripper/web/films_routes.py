@@ -65,6 +65,7 @@ def _active_rows(conn: sqlite3.Connection) -> list[dict]:
     for row in [*encodes.running(conn), *encodes.queued(conn)]:
         item = dict(row)
         item["name"] = Path(row["source"]).name
+        item["film"] = film_imports.rip_name(conn, row["rip_id"])
         item["preset_label"] = row["preset_name"]
         item["percent"] = int(round((row["progress"] or 0) * 100))
         if row["state"] == "queued":
@@ -205,7 +206,10 @@ def films_context(conn: sqlite3.Connection, *, now: datetime | None = None, erro
             "rip_id": rip["rip_id"], "label": disc["label"] if disc else "",
             "disc_type": DISC_NAMES.get(disc["disc_type"], "") if disc else "",
             "created_at": rip["created_at"], "files": views, "logs": logs,
-            "imp": imports.get(rip["rip_id"]), "starting": rip["rip_id"] in _STARTING,
+            "imp": imports.get(rip["rip_id"]), "waiting": (
+                filmimport.waiting_text(conn, rip["rip_id"])
+                if rip["main_title"] is not None and rip["rip_id"] not in imports and _radarr_set_up(conn) else None),
+            "starting": rip["rip_id"] in _STARTING,
             "in_library": rip["rip_id"] in in_library, "skipped": rip["rip_id"] in skipped,
             "failed_title": (ft := _failed_title(conn, rip, imports)),
             "failed_interrupted": ft is not None and ft[1] == "encode" and bool(
@@ -216,8 +220,9 @@ def films_context(conn: sqlite3.Connection, *, now: datetime | None = None, erro
                 rip["encode_preset"] or (default_choice if rip["state"] == "ripping" else ""), ""),
         })
     recent = [imports[r["rip_id"]] for r in film_imports.recent(conn)]
-    return {"active": _active_rows(conn), "rips": rips, "presets": [c for c in presets.choices(conn) if c[0] != "off"],
-            "recent": recent, "radarr_set_up": _radarr_set_up(conn), "no_radarr": filmimport.NO_RADARR,
+    return {"active": _active_rows(conn), **_panel_extras(conn), "rips": rips, "presets": [c for c in presets.choices(conn) if c[0] != "off"],
+            "recent": recent, "failed_imports": sum(1 for r in import_rows if r["state"] == "failed"),
+            "radarr_set_up": _radarr_set_up(conn), "no_radarr": filmimport.NO_RADARR,
             "jellyfin_set_up": _jellyfin_set_up(conn),
             "root_options": filmimport.root_options(_ROOTS["roots"], filmimport.default_root(conn)),
             "error": error, "notice": notice, "oob": oob}
@@ -227,8 +232,14 @@ def render_films(conn: sqlite3.Connection, **kwargs) -> str:
     return templates.get_template("_films_list.html").render(**films_context(conn, **kwargs))
 
 
+def _panel_extras(conn: sqlite3.Connection) -> dict:
+    left = encodes.time_left(conn, utc_now(), settings.get(conn, "encode_slots"))
+    return {"time_left": encodes.time_left_text(left) if left else "", "queued_count": len(encodes.queued(conn))}
+
+
 def render_encodes(conn: sqlite3.Connection) -> str:
-    return templates.get_template("_encodes_panel.html").render(active=_active_rows(conn), target="encodes")
+    return templates.get_template("_encodes_panel.html").render(
+        active=_active_rows(conn), target="encodes", **_panel_extras(conn))
 
 
 # -- plumbing ------------------------------------------------------------------
@@ -308,8 +319,12 @@ def _preset_error(conn, preset: str) -> str | None:
 async def films_page(request: Request):
     await _refresh_bin_days(request)
     await _refresh_roots(request)
+    from .dashboard_routes import render_summary
+
     html = await asyncio.to_thread(_with_conn, request, render_films)
-    return templates.TemplateResponse(request, "films.html", {"films_html": html})
+    summary_html = await asyncio.to_thread(
+        _with_conn, request, render_summary, datetime.now().astimezone(), request.app.state.services.runner.is_wedged)
+    return templates.TemplateResponse(request, "films.html", {"films_html": html, "summary_html": summary_html})
 
 
 @router.post("/films/encode")
@@ -351,6 +366,21 @@ async def cancel_encode(request: Request, encode_id: int):
     if row is None:
         return HTMLResponse('<p class="error">Unknown encode.</p>', status_code=404)
     await _services(request).cancel_encode(encode_id)
+    return await _respond(request)
+
+
+@router.post("/encodes/{encode_id}/run-next")
+async def run_next_encode(request: Request, encode_id: int):
+    row = await asyncio.to_thread(_with_conn, request, encodes.get, encode_id)
+    if row is None:
+        return HTMLResponse('<p class="error">Unknown encode.</p>', status_code=404)
+    await _services(request).run_next_encode(encode_id)
+    return await _respond(request)
+
+
+@router.post("/encodes/cancel-queued")
+async def cancel_queued_encodes(request: Request):
+    await _services(request).cancel_queued_encodes()
     return await _respond(request)
 
 
@@ -574,6 +604,35 @@ async def import_retry(request: Request, rip_id: int = Form(...)):
     if refusal:
         return await _respond(request, error=refusal, status_code=409)
     _start(request, rip_id, lambda s: filmimport.retry_import(s, rip_id))
+    return await _respond(request)
+
+
+@router.post("/films/import/retry-all")
+async def import_retry_all(request: Request):
+    """Retry every failed import, one at a time, through the same path as the Retry button."""
+    services = _services(request)
+    if services.radarr() is None:
+        return await _respond(request, error=filmimport.NO_RADARR, status_code=409)
+    failed = await asyncio.to_thread(services._db, lambda conn: [r["rip_id"] for r in conn.execute(
+        "SELECT rip_id FROM film_imports WHERE state = 'failed' ORDER BY rip_id")])
+    claimed = [rip_id for rip_id in failed if _claim(services, rip_id) is None]
+    if claimed:
+        async def run() -> None:
+            try:
+                for rip_id in claimed:
+                    try:
+                        await filmimport.retry_import(services, rip_id)
+                    except Exception:
+                        log.exception("film import: rip #%s retry crashed", rip_id)
+                    finally:
+                        _STARTING.discard(rip_id)
+                        services.films_changed()
+            finally:
+                for rip_id in claimed:
+                    _STARTING.discard(rip_id)
+
+        filmimport._spawn(services, run(), "film import retry all")
+        services.films_changed()
     return await _respond(request)
 
 

@@ -1,12 +1,18 @@
+{%- if time_left %}<p class="hint encode-left">{{ time_left }}</p>{% endif %}
+{%- if queued_count %}
+  <form class="encode-cancel-all"><button hx-post="/encodes/cancel-queued" hx-target="#{{ target }}"
+    hx-confirm="Cancel all {{ queued_count }} queued encode{{ '' if queued_count == 1 else 's' }}?">Cancel all queued</button></form>
+{%- endif %}
 {%- for e in active %}
   <div class="job encode-line">
     {% if e.state == "running" -%}
-      Encoding now: #{{ e.id }} {{ e.name }} · {{ e.preset_label }} · {{ e.percent }}%
+      Encoding now: #{{ e.id }} {% if e.film %}{{ e.film }} · {% endif %}{{ e.name }} · {{ e.preset_label }} · {{ e.percent }}%
       <progress max="1" value="{{ e.progress or 0 }}"></progress>
       {%- if e.estimated_finish %} · finishes ~{{ e.estimated_finish|hm }}{% endif %}
     {%- else -%}
-      Queued: #{{ e.id }} {{ e.name }} · {{ e.preset_label }} {% if e.estimate %} · ~{{ e.estimate }}{% if e.rough %} (rough){% endif %}{% endif %}
+      Queued: #{{ e.id }} {% if e.film %}{{ e.film }} · {% endif %}{{ e.name }} · {{ e.preset_label }} {% if e.estimate %} · ~{{ e.estimate }}{% if e.rough %} (rough){% endif %}{% endif %}
     {%- endif %}
+    {% if e.state == "queued" %}<button hx-post="/encodes/{{ e.id }}/run-next" hx-target="#{{ target }}">Run next</button>{% endif %}
     <button hx-post="/encodes/{{ e.id }}/cancel" hx-target="#{{ target }}">Cancel</button>
     <a class="hint" href="/encodes/{{ e.id }}/log" target="_blank">log</a>
     {% if e.message %}<div class="hint">{{ e.message }}</div>{% endif %}

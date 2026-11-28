@@ -141,7 +141,7 @@ async def _undo(flow: Flow, row) -> str:
     flow.set(state="undone", message=message)
     flow.set(state="needs_identify", step=film_imports.UNDONE_STEP, message=message, error=None, movie_id=None, encode_id=None,
              new_path=None, old_path=None, old_folder=None, recycled_path=None, extras=[], replace={},
-             imported_at=None, added_by_us=0, prev_monitored=None)
+             imported_at=None, added_by_us=0, prev_monitored=None, auto_retried=0, retry_due_at=None)
     return message
 
 

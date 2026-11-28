@@ -21,6 +21,7 @@ POLL_SECONDS = 5.0
 IMPORT_TIMEOUT_SECONDS = 600.0
 FOLDER_MOVE_POLL_SECONDS = 2.0
 FOLDER_MOVE_TIMEOUT_SECONDS = 120.0
+AUTO_RETRY_MINUTES = 5  # wait this long before retrying an import that failed with Radarr unreachable
 FOLDER_MOVE_FAILED = "Radarr didn't finish moving the film's folder."
 BUSY = "Busy, try again in a moment."
 CONFIRM_HOURS = 24
@@ -104,6 +105,9 @@ class Flow:
     def set(self, **fields) -> None:
         film_imports.update(self.conn, self.rip_id, utc_now(), **fields)
         self.services.films_changed()
+        hook = getattr(self.services, "film_event", None)
+        if hook is not None and "state" in fields:
+            hook(self.conn, self.rip_id)
 
     async def call(self, name: str, *args, **kwargs):
         return await asyncio.to_thread(getattr(self.client, name), *args, **kwargs)
@@ -124,7 +128,13 @@ class Flow:
             if not isinstance(exc, (RadarrError, FlowError, OSError)):
                 log.exception("film import: rip #%s failed at %s", self.rip_id, step)
             self.log.write(f"FAILED at {step}: {reason}")
-            self.set(state="failed", error=reason, step=step)
+            extra = {}
+            row = self.row()
+            if isinstance(exc, RadarrError) and exc.unreachable and row is not None and not row["auto_retried"]:
+                due = datetime.now().astimezone() + timedelta(minutes=AUTO_RETRY_MINUTES)
+                reason += f" Radarr was unreachable; retrying automatically at {due:%H:%M}."
+                extra = {"auto_retried": 1, "retry_due_at": due.astimezone(timezone.utc).isoformat(timespec="seconds")}  # planned; sweep_ready runs it once the time has passed
+            self.set(state="failed", error=reason, step=step, **extra)
 
     async def _step_identify(self) -> None:
         info = self.conn.execute(
@@ -399,7 +409,7 @@ class Flow:
         return out
 
     async def _step_done(self) -> None:
-        self.set(state="imported", imported_at=utc_now(), message="", error=None)
+        self.set(state="imported", imported_at=utc_now(), message="", error=None, auto_retried=0, retry_due_at=None)
         self.log.write("done")
         if self.services.jellyfin() is not None:
             self.services.refresher.trigger()
@@ -577,8 +587,9 @@ async def run_import(services, rip_id: int) -> None:
     await _locked(services, rip_id, lambda: _run(services, rip_id, "identify"))
 
 
-async def retry_import(services, rip_id: int) -> str | None:
-    """Resume a failed import at the step that failed. Returns a message when it can't."""
+async def retry_import(services, rip_id: int, *, automatic: bool = False) -> str | None:
+    """Resume a failed import at the step that failed. Returns a message when it can't.
+    A manual retry starts a new failure streak (the automatic retry is available again); the automatic one is used up."""
     async def work():
         conn = db.connect(services.config.db_path)
         try:
@@ -587,12 +598,15 @@ async def retry_import(services, rip_id: int) -> str | None:
             conn.close()
         if row is None or row["state"] not in ("failed", "waiting_other"):
             return "Nothing to retry."
+        if automatic and (row["state"] != "failed" or row["auto_retried"] != 1):
+            return "Nothing to retry."  # the plan was cancelled (another film chosen, Undo, a manual retry)
         start = row["step"] if row["step"] in STEPS else "identify"
         if STEPS.index(start) > STEPS.index("claim") and not row["tmdb_id"]:
             start = "identify"
         after_claim = STEPS.index(start) > STEPS.index("claim")
 
         async def before(flow: Flow):
+            flow.set(auto_retried=2 if automatic else 0, retry_due_at=None)
             if after_claim:  # the one-import-per-film claim was released when this rip failed
                 if not film_imports.claim(flow.conn, rip_id, row["tmdb_id"], utc_now()):
                     flow.set(state="waiting_other", message=OTHER_IMPORTING)
@@ -637,7 +651,8 @@ async def choose_film(services, rip_id: int, ref, root_folder: str | None = None
         flow.set(tmdb_id=cand.tmdb_id, title=cand.title, year=cand.year,
                  root_folder=root_folder or default_root(flow.conn), prev_monitored=None,
                  state="identifying", movie_id=None, error=None, message="", old_path=None, old_folder=None,
-                 recycled_path=None, replace={}, new_path=None, extras=[], encode_id=None, added_by_us=0, step="")
+                 recycled_path=None, replace={}, new_path=None, extras=[], encode_id=None, added_by_us=0, step="",
+                 auto_retried=0, retry_due_at=None)
         flow.log.write(f"chosen: {cand.title} ({cand.year}) tmdb {cand.tmdb_id}")
         return None
 
@@ -660,28 +675,55 @@ def failed_title(conn, rip_id: int) -> tuple[int, str] | None:
     return (t := min(found), found[t]) if found else None
 
 
+def import_wait(conn, rip_id: int, retry_pending=None, *, ignore_failed: bool = False) -> tuple[str, int] | None:
+    """Why this rip can't import yet, as (reason, count), or None when it is ready. Reasons: "no_rip",
+    "ripping", "has_import", "retry_pending", "encoding" (count = encodes still queued or running),
+    "failed_title", "no_main_encode"."""
+    rip = conn.execute("SELECT state, main_title, import_anyway FROM video_rips WHERE rip_id = ?",
+                       (rip_id,)).fetchone()
+    if rip is None:
+        return ("no_rip", 0)
+    if rip["state"] == "ripping":
+        return ("ripping", 0)
+    row = film_imports.get(conn, rip_id)
+    if row is not None and row["state"] != "identifying":
+        return ("has_import", 0)
+    if retry_pending is not None and retry_pending(rip_id):
+        return ("retry_pending", 0)
+    rows = encodes.for_rip(conn, rip_id)
+    pending = sum(1 for e in rows if e["state"] in ("queued", "running"))
+    if pending:
+        return ("encoding", pending)
+    if not (ignore_failed or rip["import_anyway"]) and failed_title(conn, rip_id) is not None:
+        return ("failed_title", 0)
+    if rip["main_title"] is None:  # TV-like: the flow marks it tv_skipped
+        done = any(e["state"] == "done" for e in rows)
+    else:
+        done = any(e["state"] == "done" and e["title"] == rip["main_title"] for e in rows)
+    return None if done else ("no_main_encode", 0)
+
+
 def ready_to_import(conn, rip_id: int, retry_pending=None, *, ignore_failed: bool = False) -> bool:
     """The whole disc is done: nothing left to rip, no encode of it queued or running, no retry waiting
     to happen, no failed title (unless the owner pressed Import anyway), and the main title has a
     finished encode. Importing earlier missed extras still being ripped, and the clean-up then deleted
     the folder under them."""
-    rip = conn.execute("SELECT state, main_title, import_anyway FROM video_rips WHERE rip_id = ?",
-                       (rip_id,)).fetchone()
-    if rip is None or rip["state"] == "ripping":
-        return False
-    row = film_imports.get(conn, rip_id)
-    if row is not None and row["state"] != "identifying":
-        return False
-    if retry_pending is not None and retry_pending(rip_id):
-        return False
-    rows = encodes.for_rip(conn, rip_id)
-    if any(e["state"] in ("queued", "running") for e in rows):
-        return False
-    if not (ignore_failed or rip["import_anyway"]) and failed_title(conn, rip_id) is not None:
-        return False
-    if rip["main_title"] is None:  # TV-like: the flow marks it tv_skipped
-        return any(e["state"] == "done" for e in rows)
-    return any(e["state"] == "done" and e["title"] == rip["main_title"] for e in rows)
+    return import_wait(conn, rip_id, retry_pending, ignore_failed=ignore_failed) is None
+
+
+def waiting_text(conn, rip_id: int) -> str | None:
+    """What the Films page says while a rip's import waits for encodes, or None."""
+    wait = import_wait(conn, rip_id)
+    if wait is not None and wait[0] == "no_main_encode":
+        return "The main title isn't being encoded; press Encode."
+    if wait is None or wait[0] != "encoding":
+        return None
+    rip = conn.execute("SELECT main_title FROM video_rips WHERE rip_id = ?", (rip_id,)).fetchone()
+    pending = [e for e in encodes.for_rip(conn, rip_id) if e["state"] in ("queued", "running")]
+    main_pending = rip["main_title"] is not None and any(e["title"] == rip["main_title"] for e in pending)
+    if main_pending and len(pending) == 1:
+        return "Waiting for the main title's encode"
+    return f"Waiting for {len(pending)} encode{'' if len(pending) == 1 else 's'}"
 
 
 def import_rip_for(conn, encode_id: int, retry_pending=None) -> int | None:
@@ -714,11 +756,35 @@ async def encode_done(services, encode_id: int) -> None:
         await maybe_start(services, rip_id)
 
 
-async def sweep_ready(services) -> None:
+async def _auto_retry(services, rip_ids: list[int]) -> None:
+    """The planned automatic retries, one at a time."""
+    try:
+        for rip_id in rip_ids:
+            try:
+                await retry_import(services, rip_id, automatic=True)
+            except Exception:
+                log.exception("film import: rip #%s automatic retry crashed", rip_id)
+            finally:
+                services._auto_retrying.discard(rip_id)
+    finally:
+        services._auto_retrying.difference_update(rip_ids)
+
+
+async def sweep_ready(services, now: datetime | None = None) -> None:
     """Start the import of every film rip that is ready but has no import yet (a missed trigger: an
-    encode that failed, a restart, Radarr set up later). One query, then a readiness check each."""
+    encode that failed, a restart, Radarr set up later). One query, then a readiness check each.
+    Also runs the automatic retry of imports that failed with Radarr unreachable, once it is due."""
     if services.radarr() is None:
         return
+    stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(timespec="seconds")
+    due = [rip_id for rip_id in await asyncio.to_thread(services._db, lambda conn: [r["rip_id"] for r in conn.execute(
+        "SELECT rip_id FROM film_imports WHERE state = 'failed' AND auto_retried = 1 AND retry_due_at <= ? "
+        "ORDER BY rip_id", (stamp,))])
+        if rip_id not in services._auto_retrying  # already queued or running
+        and (services.config.downloads_dir / str(rip_id)).is_dir()]  # the folder is gone: leave it failed
+    if due:
+        services._auto_retrying.update(due)
+        _spawn(services, _auto_retry(services, due), "film import auto retry")
 
     def find(conn):
         pending = _retry_pending(services)
@@ -818,6 +884,9 @@ async def _confirm_one(services, rip_id: int, now: datetime) -> None:
             return
         film_imports.update(conn, rip_id, utc_now(), state="in_jellyfin", message="")
         services.films_changed()
+        hook = getattr(services, "film_event", None)
+        if hook is not None:
+            hook(conn, rip_id)
         jlog.write(f"{'Jellyfin has the film' if client else '24 hours passed'}; deleted {folder}")
     finally:
         conn.close()

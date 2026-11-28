@@ -400,3 +400,61 @@ def test_import_anyway_route_imports_without_the_failed_title(radarr):
     assert client.post("/films/import-anyway", data={"rip_id": rip}, headers={"HX-Request": "true"}).status_code == 200
     assert wait_for(conn, rip, {"imported"})["state"] == "imported"
     assert conn.execute("SELECT import_anyway FROM video_rips WHERE rip_id = ?", (rip,)).fetchone()[0] == 1
+
+
+def test_retry_all_button_shows_count_and_confirms(radarr):
+    client, conn, config, fake = radarr
+    for _ in range(2):
+        set_row(conn, film_rip(conn, config), state="failed", step="import", error="boom")
+    text = client.get("/films").text
+    assert "Retry all failed imports (2)" in text and "/films/import/retry-all" in text
+    assert 'hx-confirm="Retry 2 failed imports' in text
+
+
+def test_retry_all_button_hidden_without_failures(radarr):
+    client, conn, config, fake = radarr
+    set_row(conn, film_rip(conn, config), state="needs_identify", candidates=[])
+    assert "retry-all" not in client.get("/films").text
+
+
+def test_retry_all_retries_each_failed_import_one_at_a_time(radarr, monkeypatch):
+    client, conn, config, fake = radarr
+    rips = []
+    for _ in range(3):
+        rip = film_rip(conn, config)
+        with_encode(conn, config, rip)
+        set_row(conn, rip, state="failed", step="identify", error="boom", auto_retried=2)
+        rips.append(rip)
+    active = []
+    overlap = []
+    seen = []
+    real = filmimport.retry_import
+
+    async def spy(services, rip_id):
+        active.append(rip_id)
+        overlap.append(len(active))
+        seen.append(rip_id)
+        try:
+            return await real(services, rip_id)
+        finally:
+            active.remove(rip_id)
+
+    monkeypatch.setattr(filmimport, "retry_import", spy)
+    assert client.post("/films/import/retry-all").status_code == 200
+    end = time.time() + 10
+    while time.time() < end and len(seen) < 3:
+        time.sleep(0.02)
+    wait_for(conn, rips[-1], ("imported", "failed", "needs_identify", "waiting_other", "needs_replace_ok"))
+    assert seen == sorted(rips) and max(overlap) == 1
+
+
+def test_rows_claimed_by_retry_all_show_queued(radarr):
+    from disc_ripper.web import films_routes
+    client, conn, config, fake = radarr
+    rip = film_rip(conn, config)
+    set_row(conn, rip, state="failed", step="import", error="boom")
+    films_routes._STARTING.add(rip)
+    try:
+        assert "Queued for retry" in client.get("/films").text
+    finally:
+        films_routes._STARTING.discard(rip)

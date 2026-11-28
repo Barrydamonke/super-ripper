@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 from . import encoding, presets
+from .clock import parse_utc
 
 _ACTIVE = "('queued', 'running')"
+# The one order queued encodes are taken in (and listed in): "run next" first, then main titles, then oldest.
+QUEUE_ORDER = "priority DESC, (role = 'main') DESC, id ASC"
 _SOURCE_FIELDS = ("rip_id", "title", "role", "source", "disc_type", "source_seconds", "source_bytes",
                   "source_audio", "preset_id", "preset_name")
 
@@ -66,7 +70,7 @@ def snapshot(conn: sqlite3.Connection, encode_id: int, name: str, settings_json:
 
 
 def next_queued(conn: sqlite3.Connection) -> sqlite3.Row | None:
-    return conn.execute("SELECT * FROM encodes WHERE state = 'queued' ORDER BY id LIMIT 1").fetchone()
+    return conn.execute(f"SELECT * FROM encodes WHERE state = 'queued' ORDER BY {QUEUE_ORDER} LIMIT 1").fetchone()  # noqa: S608
 
 
 def start(conn: sqlite3.Connection, encode_id: int, now: str) -> bool:
@@ -120,6 +124,23 @@ def cancel_queued(conn: sqlite3.Connection, encode_id: int, now: str) -> str:
             (now, encode_id))
     # The worker may have started it between the read and the update.
     return "cancelled" if cur.rowcount == 1 else "running"
+
+
+def cancel_all_queued(conn: sqlite3.Connection, now: str) -> list[int]:
+    """Cancel every queued encode (running ones are left alone); the ids cancelled, from one statement."""
+    with conn:
+        rows = conn.execute(
+            "UPDATE encodes SET state = 'cancelled', finished_at = ? WHERE state = 'queued' RETURNING id", (now,)).fetchall()
+    return [r[0] for r in rows]
+
+
+def run_next(conn: sqlite3.Connection, encode_id: int) -> bool:
+    """Put a queued encode ahead of everything queued. False if it is not queued."""
+    with conn:
+        cur = conn.execute(
+            "UPDATE encodes SET priority = (SELECT COALESCE(MAX(priority), 0) + 1 FROM encodes WHERE state = 'queued') "
+            "WHERE id = ? AND state = 'queued'", (encode_id,))
+    return cur.rowcount == 1
 
 
 def retry(conn: sqlite3.Connection, encode_id: int, now: str) -> int | None:
@@ -199,7 +220,7 @@ def running(conn: sqlite3.Connection) -> list[sqlite3.Row]:
 
 
 def queued(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    return conn.execute("SELECT * FROM encodes WHERE state = 'queued' ORDER BY id").fetchall()
+    return conn.execute(f"SELECT * FROM encodes WHERE state = 'queued' ORDER BY {QUEUE_ORDER}").fetchall()  # noqa: S608
 
 
 def for_rip(conn: sqlite3.Connection, rip_id: int) -> list[sqlite3.Row]:
@@ -277,3 +298,52 @@ def good_encodes(rows, raw: Path) -> list:
     """The finished encodes whose output is intact and that were made from this raw file: the only
     ones that let the raw go. (A later re-rip of the same title is a different file.)"""
     return [r for r in rows if r["state"] == "done" and output_intact(r) and same_file(Path(r["source"]), raw)]
+
+
+@dataclass
+class TimeLeft:
+    seconds: float
+    rough: bool
+
+
+def time_left(conn: sqlite3.Connection, now: str, slots: int) -> TimeLeft | None:
+    """When the running and queued encodes would all be done, given the slots; None when there are none.
+
+    Running encodes keep their slots for what they have left (to their estimated finish, else the rest
+    of their estimate); queued ones, in queue order, each go to the slot that frees first. A row with
+    no estimate adds nothing and makes the answer rough."""
+    free: list[float] = []
+    rough = False
+    for row in running(conn):
+        left = None
+        if row["estimated_finish"]:
+            try:
+                left = max((parse_utc(row["estimated_finish"]) - parse_utc(now)).total_seconds(), 0.0)
+            except (ValueError, TypeError):
+                left = None
+        if left is None:
+            est = try_estimate(conn, row)
+            if est is None:
+                rough = True
+                left = 0.0
+            else:
+                left = est.seconds * (1 - (row["progress"] or 0))
+                rough = rough or est.rough_time
+        free.append(left)
+    waiting = queued(conn)
+    if not free and not waiting:
+        return None
+    free += [0.0] * max(slots - len(free), 0)
+    for row in waiting:
+        est = try_estimate(conn, row)
+        if est is None:
+            rough = True
+            continue
+        rough = rough or est.rough_time
+        free[free.index(min(free))] += est.seconds
+    return TimeLeft(max(free), rough)
+
+
+def time_left_text(left: TimeLeft) -> str:
+    text = "Less than a minute left" if left.seconds < 60 else f"About {encoding._hours_minutes(left.seconds)} left"
+    return text + (" (rough)" if left.rough else "")

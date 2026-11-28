@@ -3,6 +3,7 @@
 {% block content %}
 <h1>Dashboard</h1>
 <div hx-ext="sse" sse-connect="/events">
+  <div id="run-summary" sse-swap="summary">{{ summary_html|safe }}</div>
   <div id="guard" sse-swap="guard">{{ guard_html|safe }}</div>
   <section class="encodes-panel">
     <h2>Encoding</h2>

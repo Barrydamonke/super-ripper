@@ -316,3 +316,98 @@ def test_films_page_jellyfin_hint_says_what_it_waits_for(films):
         for key, value in (("raw_keep_until", "jellyfin"), ("radarr_url", "http://r:7878"), ("radarr_api_key", "k")):
             conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, json.dumps(value)))
     assert "raw kept until the film is in Jellyfin (waiting for you to identify it)" in client.get("/films").text
+
+
+# -- B1/B8 ---------------------------------------------------------------------
+
+def _radarr_on(conn):
+    with conn:
+        for key, value in (("radarr_url", "http://r:7878"), ("radarr_api_key", "k")):
+            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, json.dumps(value)))
+        conn.execute("UPDATE video_rips SET main_title = 0")
+
+
+def test_encode_panel_row_names_the_film(films):
+    client, conn, config = films
+    rip = make_rip(conn, config)
+    queue(conn, rip)
+    assert "THE_LEGO_MOVIE" in client.get("/films").text.split("Encoding")[1].split("Rip ")[0]
+
+
+def test_waiting_for_the_main_titles_encode(films):
+    client, conn, config = films
+    rip = make_rip(conn, config)
+    queue(conn, rip, title=0)
+    _radarr_on(conn)
+    assert "Waiting for the main title&#39;s encode" in client.get("/films").text or \
+        "Waiting for the main title's encode" in client.get("/films").text
+
+
+def test_waiting_for_n_encodes_when_extras_are_pending_too(films):
+    client, conn, config = films
+    rip = make_rip(conn, config, names=("a.mkv", "b.mkv"))
+    queue(conn, rip, title=0)
+    queue(conn, rip, title=1)
+    _radarr_on(conn)
+    assert "Waiting for 2 encodes" in client.get("/films").text
+
+
+def test_no_waiting_note_without_pending_encodes(films):
+    client, conn, config = films
+    rip = make_rip(conn, config)
+    _radarr_on(conn)
+    assert "Waiting for" not in client.get("/films").text
+
+
+def test_main_title_without_an_encode_says_to_press_encode(films):
+    client, conn, config = films
+    rip = make_rip(conn, config)
+    eid = queue(conn, rip, title=0)
+    client.post(f"/encodes/{eid}/cancel")
+    _radarr_on(conn)
+    text = client.get("/films").text.replace("&#39;", "'")
+    assert "The main title isn't being encoded; press Encode." in text
+
+
+def test_import_wait_reasons(films):
+    from disc_ripper import filmimport
+
+    _, conn, config = films
+    rip = make_rip(conn, config)
+    _radarr_on(conn)
+    assert filmimport.import_wait(conn, rip) == ("no_main_encode", 0)
+    queue(conn, rip, title=0)
+    assert filmimport.import_wait(conn, rip) == ("encoding", 1)
+    assert not filmimport.ready_to_import(conn, rip)
+
+
+def test_panel_has_run_next_and_cancel_all(films):
+    client, conn, config = films
+    rip = make_rip(conn, config, names=("a.mkv", "b.mkv"))
+    a, b = queue(conn, rip, 0), queue(conn, rip, 1)
+    page = client.get("/films").text
+    assert f'hx-post="/encodes/{a}/run-next"' in page and f'hx-post="/encodes/{b}/run-next"' in page
+    assert 'hx-post="/encodes/cancel-queued"' in page and 'hx-confirm="Cancel all 2 queued encodes?"' in page
+    assert "left" in page and "(rough)" in page
+    assert "Cancel all" in client.get("/").text
+
+
+def test_run_next_route(films):
+    client, conn, config = films
+    rip = make_rip(conn, config, names=("a.mkv", "b.mkv"))
+    a, b = queue(conn, rip, 0), queue(conn, rip, 1)
+    assert client.post(f"/encodes/{b}/run-next").status_code == 200
+    assert encodes.next_queued(conn)["id"] == b
+    assert client.post("/encodes/999/run-next").status_code == 404
+
+
+def test_cancel_queued_route_keeps_running(films):
+    client, conn, config = films
+    rip = make_rip(conn, config, names=("a.mkv", "b.mkv", "c.mkv"))
+    running = queue(conn, rip, 0, state="running")
+    queue(conn, rip, 1)
+    queue(conn, rip, 2)
+    assert client.post("/encodes/cancel-queued").status_code == 200
+    states = [r[0] for r in conn.execute("SELECT state FROM encodes ORDER BY id")]
+    assert states == ["running", "cancelled", "cancelled"] and running
+    assert "Cancel all" not in client.get("/films").text  # nothing queued now

@@ -186,7 +186,7 @@ def test_every_setting_has_a_group_in_order():
         if d.group not in order:
             order.append(d.group)
         assert order.index(d.group) == len(order) - 1, f"{d.key} splits the {d.group} group"
-    assert order == ["DVD and Blu-ray", "Encoding", "Radarr", "Jellyfin", "Audio CDs", "Power schedule", "Debug"]
+    assert order == ["DVD and Blu-ray", "Encoding", "Radarr", "Jellyfin", "Discord", "Audio CDs", "Power schedule", "Debug"]
 
 
 def test_removed_settings_are_gone():
@@ -213,3 +213,35 @@ def test_show_test_jobs_setting(conn):
 def test_encode_slots_help_says_it_applies_at_once():
     d = {d.key: d for d in settings.SETTINGS}["encode_slots"]
     assert "restart" not in d.help
+
+
+def test_discord_settings_defaults_and_group():
+    by_key = {d.key: d for d in settings.SETTINGS}
+    assert by_key["discord_webhook_url"].kind == "secret"
+    assert all(by_key[k].group == "Discord" for k in (
+        "discord_webhook_url", "discord_mention", "discord_problems", "discord_needs_you",
+        "discord_film_finished", "discord_every_step"))
+    assert [by_key[k].default for k in ("discord_problems", "discord_needs_you", "discord_film_finished",
+                                        "discord_every_step")] == [True, True, True, False]
+
+
+def _form(**over):
+    base = {d.key: str(d.default) for d in settings.SETTINGS if d.kind not in ("bool",)}
+    base.update(over)
+    return base
+
+
+def test_discord_webhook_must_be_a_discord_address():
+    with pytest.raises(settings.SettingsError) as exc:
+        settings.parse_form(_form(discord_webhook_url="https://example.com/hook"))
+    assert "discord_webhook_url" in exc.value.errors
+    ok = settings.parse_form(_form(discord_webhook_url="https://discordapp.com/api/webhooks/1/abc"))
+    assert ok["discord_webhook_url"].endswith("/abc")
+
+
+def test_discord_mention_is_digits_or_role():
+    for good in ("", "123456", "role:123"):
+        assert settings.parse_form(_form(discord_mention=good))["discord_mention"] == good
+    for bad in ("@everyone", "role:", "12a", "<@123>"):
+        with pytest.raises(settings.SettingsError):
+            settings.parse_form(_form(discord_mention=bad))

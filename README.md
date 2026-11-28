@@ -248,6 +248,15 @@ Encodes that finished before Radarr was set up are imported automatically once R
 10. In a browser, type in the Identify search box and wait for an encode to progress; the text and results must stay.
 11. Check Jellyfin's watch history on a replaced film, and that the rip's downloads folder is deleted once Jellyfin shows the film.
 
+### Discord notifications
+
+The ripper can post short messages to a Discord channel, so you know when a disc needs you without watching the page.
+
+1. In Discord, open the channel's settings, then Integrations, then Webhooks, then New Webhook. Press Copy Webhook URL.
+2. In the ripper's Settings, under Discord, paste it into "Discord webhook address" and press Save settings. Then press "Send test message". The address is a secret: it is never shown again.
+3. Pick what you want to hear about. On by default: problems (a rip, encode or import failed, a drive is stuck, no room to start), things that need you (a held disc, a film to identify, a replace to OK), and films finished (imported, and in Jellyfin). "Every step" is off by default; it adds disc inserted, rip started and done, and encode started and done.
+4. To be pinged on problems and things that need you, fill in "Discord user to ping". In Discord, turn on Developer Mode (User Settings, Advanced), then right-click your name and choose Copy User ID, and paste the digits. For a role, write `role:` and the role's ID. Nothing else ever pings, whatever a disc is called.
+
 ## Update
 
 Docker tab → the container → Check for updates (or Force update). Settings and the database live in `/config`, so they survive updates.

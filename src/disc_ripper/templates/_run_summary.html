@@ -1,0 +1,2 @@
+{#- The run summary line; data-needs-count feeds the tab title badge (static/title-badge.js). -#}
+<p class="run-summary" data-needs-count="{{ summary.needs_you }}">{{ summary.text }}{% if summary.needs_you %} · <strong>{{ summary.needs_you }} need{{ "s" if summary.needs_you == 1 else "" }} you</strong>{% endif %}</p>
