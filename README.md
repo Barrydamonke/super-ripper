@@ -9,6 +9,7 @@ Current state: **steps 4 and 6 are built** (DVD and Blu-ray ripping, and encodin
   - Insert a CD and it rips to FLAC (cyanrip), checked against AccurateRip, identified on MusicBrainz, tagged, and given its cover.
   - A clean rip files itself into `/data/MEDIA/Music/<Album Artist>/<Album> (<Year>)/`.
   - Anything that needs a decision waits on the **Music** page: no match, several possible releases, unverified tracks, or an album you already have.
+  - If MusicBrainz was busy or unreachable, the rip looks it up again by itself 10 minutes later, up to 6 times, before asking for you; a rip waiting for a look also has a **Look up again** button. Discord (if set up) says when a CD needs a look and when one is filed.
 - **Shutdown guard:** reads the Pi's power schedule and tells unraid-backend, through `/api/busy`, to wait while a job runs, for at most the grace period after the scheduled end.
 - **DVDs and Blu-rays:** insert a disc and it is scanned with MakeMKV, then the main title is ripped to MKV into the downloads folder and the disc ejects. Encoding and importing the film into the library are described below.
 

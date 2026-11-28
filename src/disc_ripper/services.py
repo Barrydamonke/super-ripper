@@ -39,6 +39,7 @@ log = logging.getLogger(__name__)
 
 SCHEDULE_REFRESH_SECONDS = 300
 RAW_SWEEP_SECONDS = 600
+CD_LOOKUP_SECONDS = 60
 FILM_CONFIRM_SECONDS = 300
 PRUNE_SECONDS = 24 * 3600
 SCAN_MISSING = "The rip's scan is missing, so its length can't be checked; can't encode."
@@ -334,6 +335,28 @@ class Services:
         rips by itself, so that is not news)."""
         if reasons and not (len(reasons) == 1 and reasons[0].startswith(titles.DECOY_REASON + ":")):
             await self._tell(self._held_events, drive_id, label, reasons, scan_job_id)
+
+    def cd_event(self, job_id: int) -> None:
+        """A CD rip was filed or is waiting for a look (called after the database write, on the loop)."""
+        try:
+            conn = db.connect(self.config.db_path)
+            try:
+                row = cd_rips.get(conn, job_id)
+            finally:
+                conn.close()
+            if row is None:
+                return
+            if row["state"] == "filed":
+                self.notify_event("finished", f"Filed: {row['summary'] or 'audio CD'}", ("cd_filed", job_id))
+            elif row["state"] == "needs_look":
+                if row["lookup_due_at"]:
+                    return  # an automatic re-lookup is planned: only its final result is news
+                reasons = json.loads(row["reasons"] or "[]")
+                summary = row["summary"] or "Unknown album"
+                self.notify_event("needs_you", f"Audio CD needs a look: {summary} — {'; '.join(reasons)}.",
+                                  ("cd_needs_look", job_id, tuple(reasons)))
+        except Exception:
+            log.exception("discord: describing CD rip #%s failed", job_id)
 
     def film_event(self, conn, rip_id: int) -> None:
         """A film import changed state (called by the import flow, on the loop)."""
@@ -1099,6 +1122,14 @@ class Services:
                 log.exception("encode: deleting old raw rips failed")
             await asyncio.sleep(RAW_SWEEP_SECONDS)
 
+    async def _cd_lookup_loop(self) -> None:
+        while True:  # also the start-up check: due rows are picked up on the first pass
+            try:
+                await cdrip.sweep_lookups(self)
+            except Exception:  # never let the loop die
+                log.exception("cdrip: automatic re-lookups failed")
+            await asyncio.sleep(CD_LOOKUP_SECONDS)
+
     async def _film_confirm_loop(self) -> None:
         while True:
             try:
@@ -1546,6 +1577,7 @@ class Services:
         for coro, name in (
             (self._raw_sweep_loop(), "raw sweep"),
             (self._film_confirm_loop(), "film import confirm"),
+            (self._cd_lookup_loop(), "cd lookup"),
             (self.monitor.run(), "media monitor"),
             (self._schedule_loop(), "schedule refresh"),
             (self._guard_loop(), "guard tick"),

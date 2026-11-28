@@ -138,6 +138,7 @@ async def _resolve(request: Request, job_id: int, make_plan, *, allow_duplicate=
         return _item(request, job_id, error="A file with that name is already in the library.", status_code=400,
                      form=form)
     request.app.state.services.refresher.trigger()
+    cdrip.announce(request.app.state.services, job_id)
     return _done(request, "/music")
 
 
@@ -242,6 +243,25 @@ async def file_anyway(request: Request, job_id: int):
         return cdrip.plan_for_candidate(conn, rip, match[0])
 
     return await _resolve(request, job_id, plan, allow_duplicate=True)
+
+
+@router.post("/music/{job_id}/lookup-again")
+async def lookup_again(request: Request, job_id: int):
+    """Run the MusicBrainz lookup again now (the audio is already ripped)."""
+    rip = await asyncio.to_thread(_call, request, cd_rips.get, job_id)
+    if rip is None:
+        return HTMLResponse("<p>Unknown rip.</p>", status_code=404)
+    if rip["state"] != "needs_look" or job_id in cdrip._reidentifying:
+        return _item(request, job_id, error="This rip isn't waiting for a look any more, or is being looked up.",
+                     status_code=400)
+    try:
+        ran = await cdrip.reidentify(request.app.state.services, job_id, automatic=False)
+    except Exception as exc:
+        return _item(request, job_id, error=f"The lookup failed: {exc}", status_code=400)
+    if not ran:
+        return _item(request, job_id, error="Nothing to look up: the audio is gone or the rip is busy.",
+                     status_code=400)
+    return _done(request, f"/music/{job_id}")
 
 
 @router.post("/music/{job_id}/discard")

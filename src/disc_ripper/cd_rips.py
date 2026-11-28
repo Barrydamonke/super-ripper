@@ -10,7 +10,7 @@ from .clock import utc_now
 _JSON_FIELDS = {"reasons", "candidates", "accuraterip"}
 _FIELDS = {
     "state", "reasons", "candidates", "release_id", "medium", "accuraterip",
-    "downloads_path", "filed_path", "album_key", "summary",
+    "downloads_path", "filed_path", "album_key", "summary", "lookup_attempts", "lookup_due_at",
 }
 
 
@@ -128,3 +128,12 @@ def disc_in_drive(conn: sqlite3.Connection, drive_id: str) -> sqlite3.Row | None
     return conn.execute(
         "SELECT * FROM discs WHERE drive_id = ? ORDER BY last_seen DESC LIMIT 1", (drive_id,)
     ).fetchone()
+
+
+def due_lookups(conn: sqlite3.Connection, now: str) -> list[int]:
+    """Rips waiting for an automatic MusicBrainz re-lookup that is due."""
+    rows = conn.execute(
+        "SELECT job_id FROM cd_rips WHERE state = 'needs_look' AND lookup_due_at IS NOT NULL AND lookup_due_at <= ? "
+        "ORDER BY lookup_due_at, job_id", (now,)
+    ).fetchall()
+    return [r[0] for r in rows]
