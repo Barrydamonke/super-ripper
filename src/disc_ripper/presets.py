@@ -496,8 +496,9 @@ def uses(conn: sqlite3.Connection, preset_id: int) -> list[str]:
         out.append("a rip in progress")
     if conn.execute("SELECT 1 FROM video_rips WHERE encode_preset = ? AND state = 'move_failed'", (key,)).fetchone():
         out.append("a rip waiting to be moved (Move again or Remove it on the Films page)")
-    if default_choice(conn) == key:
-        out.append("After ripping")
+    for kind, name in _TYPED.items():
+        if default_choice(conn, kind) == key:
+            out.append(f"After ripping a {name}")
     return out
 
 
@@ -535,8 +536,15 @@ def delete_preset(conn: sqlite3.Connection, preset_id: int) -> str | None:
 _DEFAULT_KEY = "internal.encode_default"
 
 
-def default_choice(conn: sqlite3.Connection) -> str:
-    return str(settings.get_internal(conn, _DEFAULT_KEY, "1"))
+_TYPED = {"dvd": "DVD", "bluray": "Blu-ray"}
+
+
+def default_choice(conn: sqlite3.Connection, disc_type: str | None = None) -> str:
+    """The after-rip choice for a disc type: its own, else the older shared one, else Standard."""
+    fallback = str(settings.get_internal(conn, _DEFAULT_KEY, "1"))
+    if disc_type in _TYPED:
+        return str(settings.get_internal(conn, f"{_DEFAULT_KEY}.{disc_type}", fallback))
+    return fallback
 
 
 def parse_choice(conn: sqlite3.Connection, value: str, *, allow_off: bool = True) -> str | None:
@@ -548,10 +556,10 @@ def parse_choice(conn: sqlite3.Connection, value: str, *, allow_off: bool = True
     return UNKNOWN
 
 
-def set_default_choice(conn: sqlite3.Connection, choice: str) -> str | None:
+def set_default_choice(conn: sqlite3.Connection, choice: str, disc_type: str | None = None) -> str | None:
     error = parse_choice(conn, choice)
     if error is None:
-        settings.set_internal(conn, _DEFAULT_KEY, choice)
+        settings.set_internal(conn, f"{_DEFAULT_KEY}.{disc_type}" if disc_type in _TYPED else _DEFAULT_KEY, choice)
     return error
 
 

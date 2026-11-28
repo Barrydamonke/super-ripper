@@ -516,3 +516,15 @@ def test_orphan_sweep_leaves_a_title_being_ripped_again(filed, setup):
         setup.execute("INSERT INTO jobs (drive_id, kind, state, params, needs_bytes, uses_drive, created_at) "
                       "VALUES ('serial:A', 'rip_title', 'running', ?, 0, 1, 't')", (json.dumps({"rip_id": rip, "title": 0}),))
     assert services._sweep_orphan_raws(setup) == 0 and raw.exists()
+
+
+def test_rip_completion_uses_the_discs_own_type_default(config, setup):
+    services, rip = scanned(config, setup)
+    setup.execute("UPDATE video_discs SET disc_type = 'bluray'")
+    setup.execute("UPDATE drives SET disc_type = 'bluray'")
+    setup.commit()
+    presets.set_default_choice(setup, "off", "dvd")
+    presets.set_default_choice(setup, "2", "bluray")
+    run_until_done(config, setup, services, rip)
+    [row] = encodes_of(setup)
+    assert row["preset_id"] == 2

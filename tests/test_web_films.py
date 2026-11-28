@@ -244,6 +244,16 @@ def test_films_page_shows_each_rips_encode_choice(films):
     assert "Encode with: Fast" in client.get("/films").text
 
 
+def test_ripping_rip_shows_its_disc_types_default(films):
+    client, conn, config = films
+    rip = make_rip(conn, config, disc_type="bluray")
+    conn.execute("UPDATE video_rips SET state = 'ripping' WHERE rip_id = ?", (rip,))
+    conn.commit()
+    presets.set_default_choice(conn, "2", "bluray")
+    presets.set_default_choice(conn, "3", "dvd")
+    assert "Encode with: Fast" in client.get("/films").text
+
+
 def test_old_rip_without_a_choice_shows_none(films):
     client, conn, config = films
     rip = make_rip(conn, config)

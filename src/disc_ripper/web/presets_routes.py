@@ -78,7 +78,8 @@ def _list(request: Request, conn: sqlite3.Connection, *, error: str | None = Non
                      for kind, label in (("bluray", "Blu-ray"), ("dvd", "DVD"))]
         cards.append({"preset": p, "video": video, "audio": audio, "estimates": estimates})
     return templates.TemplateResponse(request, "presets.html", {
-        "cards": cards, "choices": presets.choices(conn), "default": presets.default_choice(conn), "error": error,
+        "cards": cards, "choices": presets.choices(conn), "default_dvd": presets.default_choice(conn, "dvd"),
+        "default_bluray": presets.default_choice(conn, "bluray"), "error": error,
     })
 
 
@@ -90,7 +91,12 @@ def presets_page(request: Request, conn: sqlite3.Connection = Depends(get_conn))
 @router.post("/presets/default")
 async def set_default(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
     form = await _form(request)
-    error = presets.set_default_choice(conn, form.get("choice", ""))
+    error = None
+    for kind in ("dvd", "bluray"):
+        error = error or presets.parse_choice(conn, form.get(kind, ""))
+    if not error:
+        for kind in ("dvd", "bluray"):
+            presets.set_default_choice(conn, form[kind], kind)
     if error:
         return _list(request, conn, error=error)
     return RedirectResponse("/presets", status_code=303)

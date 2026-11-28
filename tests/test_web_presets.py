@@ -96,7 +96,7 @@ def test_preview_shows_error_inline(client):
 def test_delete_refused_in_use(client, conn):
     assert presets.set_default_choice(conn, "2") is None
     r = client.post("/presets/2/delete")
-    assert "Fast is in use by After ripping" in r.text
+    assert "Fast is in use by After ripping a DVD and After ripping a Blu-ray" in r.text
     assert presets.get_preset(conn, 2) is not None
 
 
@@ -107,8 +107,25 @@ def test_delete_unused(client, conn):
 
 
 def test_after_ripping_default(client, conn):
-    client.post("/presets/default", data={"choice": "off"})
-    assert presets.default_choice(conn) == "off"
+    assert client.post("/presets/default", data={"dvd": "off", "bluray": "2"}).status_code == 303
+    assert presets.default_choice(conn, "dvd") == "off" and presets.default_choice(conn, "bluray") == "2"
+
+
+def test_after_ripping_page_shows_both_stored_values(client, conn):
+    presets.set_default_choice(conn, "2", "dvd")
+    presets.set_default_choice(conn, "off", "bluray")
+    page = client.get("/presets").text
+    import re
+    dvd = re.search(r'<select name="dvd">(.*?)</select>', page, re.S).group(1)
+    blu = re.search(r'<select name="bluray">(.*?)</select>', page, re.S).group(1)
+    assert '<option value="2" selected>' in dvd and '<option value="off" selected>' in blu
+    assert "After ripping a DVD" in page and "After ripping a Blu-ray" in page
+
+
+def test_after_ripping_rejects_unknown_id_and_saves_nothing(client, conn):
+    r = client.post("/presets/default", data={"dvd": "2", "bluray": "99"})
+    assert "Unknown preset." in r.text
+    assert presets.default_choice(conn, "dvd") == "1"
 
 
 def test_edit_form_wiring_and_ids(client):

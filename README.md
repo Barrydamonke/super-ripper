@@ -129,7 +129,7 @@ Settings has an **Encoding** group:
 - **raw_keep_hours:** how long the raw file is kept after a good encode (default 24).
 - **encode_stall_minutes:** stop an encoder that prints nothing for this long (default 10).
 
-What a finished rip does next is set by **After ripping** on the Presets page. To pick differently for one disc, use **Encode with** on its drive card while it scans or rips; titles that finish after a change use the new choice. The Films page shows each rip's choice.
+What a finished rip does next is set by **After ripping a DVD** and **After ripping a Blu-ray** on the Presets page. To pick differently for one disc, use **Encode with** on its drive card while it scans or rips; titles that finish after a change use the new choice. The Films page shows each rip's choice.
 
 Encodes queue behind the shutdown guard (a running encode holds shutdown like a rip, and an encode that would run past the grace period waits for the next session) and behind the work-area space check. Stopping the container mid-encode marks the encode interrupted and it restarts at the next boot, unless it has already been started twice (it keeps crashing the container): then it stays interrupted until you press Retry (shutdowns count too: an encode interrupted twice, however it happened, stops and waits for Retry). An encode with no history yet only has a rough time guess, and a guess never fails an encode: it waits for a session it fits. Once a time has been measured, an encode that can never fit one session fails with advice to choose a faster preset. A preset whose saved settings no longer validate fails only its own encodes (Edit the preset, then Retry) and is hidden from the lists until fixed.
 
@@ -162,7 +162,7 @@ Each rip has a **Remove** button (after a confirmation). It deletes the rip's fo
 
 The **Presets** page (`/presets`, in the nav) lists every preset with a plain summary, an estimate for a DVD and a Blu-ray, and **Edit**, **Copy** and **Delete**. **New preset** and **Copy** open the edit page; Copy starts from an existing preset. Rips keep every language on the disc; each preset decides which tracks go into its encode.
 
-**After ripping** at the top picks the preset a finished rip queues on its own, or Off. It replaces the old `encode_after_rip` setting.
+**After ripping a DVD** and **After ripping a Blu-ray** at the top pick the preset a finished rip queues on its own, or Off. It replaces the old `encode_after_rip` setting.
 
 The edit page has three sections:
 - **Video:** the engine (HandBrake or ffmpeg), the mode (software, hardware or copy), the codec, quality for DVD and for Blu-ray (lower is better), speed (software only), a height cap (scales down only, never up), deinterlacing (auto is DVDs only, off, or always) and crop (off, or auto to cut the black bars).

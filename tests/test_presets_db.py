@@ -45,7 +45,7 @@ def test_create_update_delete_and_uses(conn):
     eid = queue(conn, pid, "Anime 2")
     assert presets.delete_preset(conn, pid) == "Anime 2 is in use by a queued encode; choose another preset there first."
     presets.set_default_choice(conn, "1")
-    assert "After ripping" in presets.uses(conn, 1)
+    assert presets.uses(conn, 1) == ["After ripping a DVD", "After ripping a Blu-ray"]
     assert encodes.start(conn, eid, NOW)
     assert presets.uses(conn, pid) == ["a running encode"]
     encodes.finish(conn, eid, "done", NOW, output="/o.mkv", output_bytes=1, speed=1.0)
@@ -101,6 +101,24 @@ def test_default_choice(conn):
     assert presets.default_choice(conn) == "1"
     assert presets.set_default_choice(conn, "99") == "Unknown preset." and presets.default_choice(conn) == "1"
     assert presets.set_default_choice(conn, "off") is None and presets.default_choice(conn) == "off"
+
+
+def test_default_choice_per_type_fallbacks(conn):
+    assert presets.default_choice(conn, "dvd") == presets.default_choice(conn, "bluray") == "1"
+    presets.set_default_choice(conn, "2")  # the older shared key
+    assert [presets.default_choice(conn, t) for t in ("dvd", "bluray", None, "audio")] == ["2"] * 4
+    assert presets.set_default_choice(conn, "off", "bluray") is None
+    assert presets.default_choice(conn, "bluray") == "off" and presets.default_choice(conn, "dvd") == "2"
+    assert presets.default_choice(conn) == "2"
+    assert presets.set_default_choice(conn, "99", "dvd") == "Unknown preset."
+
+
+def test_uses_names_the_disc_type(conn):
+    presets.set_default_choice(conn, "2", "dvd")
+    presets.set_default_choice(conn, "3", "bluray")
+    assert presets.uses(conn, 2) == ["After ripping a DVD"]
+    assert presets.uses(conn, 3) == ["After ripping a Blu-ray"]
+    assert presets.uses(conn, 1) == []
 
 
 def test_history_by_fingerprint(conn):
